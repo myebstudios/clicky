@@ -120,9 +120,9 @@ final class AgentRuntime {
 
             let currentSignaturesByDisplayID = Dictionary(uniqueKeysWithValues: screenCaptures.map { ($0.displayID, Self.makeScreenshotSignature(from: $0.imageData)) })
 
-            if let previousActionRequiringVerification {
+            if let actionRequiringVerification = previousActionRequiringVerification {
                 let verificationResult = AgentVerifier.verify(
-                    executionResult: previousActionRequiringVerification,
+                    executionResult: actionRequiringVerification,
                     previousSignaturesByDisplayID: previousActionScreenSignaturesByDisplayID,
                     currentSignaturesByDisplayID: currentSignaturesByDisplayID
                 )
