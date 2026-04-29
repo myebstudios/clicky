@@ -8,6 +8,7 @@
 //
 
 import AVFoundation
+import AppKit
 import Combine
 import CoreGraphics
 import Foundation
@@ -1932,20 +1933,6 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    /// Result of parsing a single agent-loop turn from Grok's response.
-    private struct AgentTurnParseResult {
-        let spokenText: String
-        let mouseAction: String?
-        let mouseCoordinate: CGPoint?
-        let mouseScreenNumber: Int?
-        let browserURLs: [String]
-        let shellCommand: String?
-        let directive: AgentDirective
-        let abortReason: String?
-        let waitOverrideMillis: Int?
-        let plan: String?
-    }
-
     struct TutorialStepParseResult {
         let spokenText: String
         let currentStep: Int?
@@ -1957,12 +1944,6 @@ final class CompanionManager: ObservableObject {
         let waitMillis: Int?
         let shouldContinue: Bool
         let isDone: Bool
-    }
-
-    private enum AgentDirective {
-        case `continue`
-        case done
-        case abort
     }
 
     static func parseTutorialStep(from responseText: String) -> TutorialStepParseResult {
@@ -2019,125 +2000,6 @@ final class CompanionManager: ObservableObject {
             waitMillis: waitOverride,
             shouldContinue: shouldContinue,
             isDone: isDone
-        )
-    }
-
-    /// Cheap fingerprint of a JPEG screenshot used to detect "the screen
-    /// didn't change after my action" between agent-loop iterations. We
-    /// compare byte-length plus four 8-byte samples spaced through the data.
-    /// Two captures of an unchanged screen come out byte-identical at our
-    /// configured JPEG quality, so any difference here is signal.
-    struct ScreenshotSignature: Equatable {
-        let byteCount: Int
-        let samples: [UInt64]
-    }
-
-    private static func makeScreenshotSignature(from data: Data) -> ScreenshotSignature {
-        let count = data.count
-        guard count >= 64 else {
-            return ScreenshotSignature(byteCount: count, samples: [])
-        }
-        let offsets: [Int] = [
-            count / 8,
-            count / 4,
-            count / 2,
-            (count * 3) / 4
-        ]
-        var samples: [UInt64] = []
-        samples.reserveCapacity(offsets.count)
-        for offset in offsets {
-            let safeOffset = min(offset, count - 8)
-            var value: UInt64 = 0
-            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                let base = raw.baseAddress!.advanced(by: safeOffset)
-                memcpy(&value, base, 8)
-            }
-            samples.append(value)
-        }
-        return ScreenshotSignature(byteCount: count, samples: samples)
-    }
-
-    static func anyScreenshotChanged(
-        previousSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature],
-        currentSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature]
-    ) -> Bool {
-        for (displayID, previousSignature) in previousSignaturesByDisplayID {
-            guard let currentSignature = currentSignaturesByDisplayID[displayID] else {
-                return true
-            }
-            if currentSignature != previousSignature {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Parse the Agent Mode tags out of a single-turn Grok response. This
-    /// reuses the existing `parseResponseTags` regex (for the action tags) and
-    /// then layers the agent-loop directives on top.
-    private static func parseAgentTurn(from responseText: String) -> AgentTurnParseResult {
-        // Strip the [PLAN: ...] tag first; the brackets inside the body would
-        // otherwise confuse the action regex.
-        var working = responseText
-        var planText: String? = nil
-        if let planRegex = try? NSRegularExpression(pattern: #"\[PLAN:\s*(.+?)\]"#, options: [.dotMatchesLineSeparators]),
-           let match = planRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            if let bodyRange = Range(match.range(at: 1), in: working) {
-                planText = String(working[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
-            }
-        }
-
-        // Strip any [WAIT:ms] tag and capture the value.
-        var waitOverride: Int? = nil
-        if let waitRegex = try? NSRegularExpression(pattern: #"\[WAIT:\s*(\d+)\s*\]"#, options: []),
-           let match = waitRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            if let valueRange = Range(match.range(at: 1), in: working) {
-                waitOverride = Int(working[valueRange])
-            }
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
-            }
-        }
-
-        // Strip and classify the directive tag.
-        var directive: AgentDirective = .done
-        var abortReason: String? = nil
-        if let abortRegex = try? NSRegularExpression(pattern: #"\[ABORT(?::([^\]]+))?\]"#, options: []),
-           let match = abortRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            directive = .abort
-            if match.numberOfRanges >= 2,
-               let reasonRange = Range(match.range(at: 1), in: working) {
-                abortReason = String(working[reasonRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
-            }
-        } else if working.range(of: "[CONTINUE]") != nil {
-            directive = .continue
-            working = working.replacingOccurrences(of: "[CONTINUE]", with: "")
-        } else if working.range(of: "[DONE]") != nil {
-            directive = .done
-            working = working.replacingOccurrences(of: "[DONE]", with: "")
-        }
-
-        // Now run the existing action-tag parser on the cleaned text.
-        let parsed = parseResponseTags(from: working)
-        let shellCommand = extractShellCommand(from: working)
-
-        return AgentTurnParseResult(
-            spokenText: stripShellTag(from: parsed.spokenText),
-            mouseAction: parsed.mouseAction,
-            mouseCoordinate: parsed.mouseCoordinate,
-            mouseScreenNumber: parsed.mouseScreenNumber,
-            browserURLs: parsed.browserURLs,
-            shellCommand: shellCommand,
-            directive: directive,
-            abortReason: abortReason,
-            waitOverrideMillis: waitOverride,
-            plan: planText
         )
     }
 
@@ -2220,6 +2082,7 @@ final class CompanionManager: ObservableObject {
         let agentTaskId = startActiveAgentTask(for: initialTranscript)
         var finalAgentTaskState: BuddyAgentTaskState = .completed
         var finalAgentTaskStatusText = "Task completed."
+        var firstIterationImageData: Data?
 
         if shouldUseMainVoiceAndSpeech {
             voiceState = .processing
@@ -2244,484 +2107,53 @@ final class CompanionManager: ObservableObject {
             isAgentLoopRunning = false
             currentAgentStep = 0
             currentAgentStatusText = ""
-            // Leave agentPlanText set briefly so the panel still shows the
-            // last plan after [DONE]; it gets cleared on the next request.
         }
 
-        // Build the Agent Mode-augmented system prompt once for the whole loop.
-        let systemPrompt = buildSystemPrompt(includeTakeoverExtension: true)
-
-        // Internal turn-text history scoped to this loop so we can
-        // replay prior assistant turns inline as context. Seeded from
-        // the current session's recent turns; subsequent step replies
-        // are appended below. Only the user's most recent transcript
-        // is sent as a real user turn each iteration; prior turns are
-        // flattened to short synthetic strings to keep tokens sane.
-        var loopHistory: [(userPlaceholder: String, assistantResponse: String)] = sessionStore.recentTurnsForAPI().map {
-            ($0.userTranscript, $0.assistantResponse)
-        }
-
-        var stepIndex = 0
-        var lastDirective: AgentDirective = .continue
-        var forcedNextPrompt: String? = nil
-        // Captured on the first iteration and stored alongside the
-        // consolidated session turn at the end, so the user can see
-        // the starting frame the buddy was looking at.
-        var firstIterationImageData: Data? = nil
-
-        // Screenshot-change tracking. After every action we re-capture and
-        // compare against the previous frame. If the cursor screen looks
-        // identical, it means the click missed (or the OS didn't react), and
-        // we tell the model so on the next turn instead of letting it repeat
-        // the same wrong coordinate. After a few consecutive no-changes we
-        // bail out rather than burning the whole step budget.
-        var previousTargetScreenID: CGDirectDisplayID?
-        var previousScreenSignature: ScreenshotSignature?
-        var previousActionScreenSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature]?
-        var previousActionRequiresVerification = false
-        var previousActionWasToolCall = false
-        var consecutiveNoChangeCount: Int = 0
-        let maxConsecutiveNoChange: Int = 2
-
-        // Prepare MCP tools for Grok once at the start of the loop.
-        let mcpToolsAsFunctions = availableMCPTools.values.flatMap { $0 }.map { tool -> [String: Any] in
-            let toolParameters = tool.inputSchema.mapValues { $0.value }
-            return [
-                "type": "function",
-                "function": [
-                    "name": tool.name,
-                    "description": tool.description ?? "",
-                    "parameters": toolParameters.isEmpty ? [
-                        "type": "object",
-                        "properties": [:]
-                    ] : toolParameters
-                ]
-            ]
-        }
-
-        while stepIndex < Self.maxAgentLoopSteps && lastDirective == .continue && !Task.isCancelled {
-            stepIndex += 1
-            currentAgentStep = stepIndex
-            updateActiveAgentTask(
-                id: agentTaskId,
-                state: stepIndex == 1 ? .planning : .running,
-                statusText: stepIndex == 1 ? "Looking at the screen..." : "Checking the result...",
-                stepIndex: stepIndex
-            )
-
-            do {
-                let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
-                guard !Task.isCancelled else {
-                    finalAgentTaskState = .cancelled
-                    return
-                }
-
-                // Stash the first iteration's cursor-screen JPEG so the
-                // session log can show what the buddy started with.
-                if stepIndex == 1 {
-                    firstIterationImageData = screenCaptures.first(where: { $0.isCursorScreen })?.imageData
-                        ?? screenCaptures.first?.imageData
-                }
-
-                // Compute a cheap signature for every screen so we can
-                // detect "nothing changed" on the specific monitor we target.
-                let signaturesByDisplayID = Dictionary(uniqueKeysWithValues: screenCaptures.map { ($0.displayID, Self.makeScreenshotSignature(from: $0.imageData)) })
-
-                // Detect a missed click by comparing this turn's target screen
-                // against its signature from the previous turn. Only meaningful
-                // if we actually had a target screen last time.
-                var screenLooksUnchanged = false
-                if stepIndex > 1, let prevID = previousTargetScreenID, let prevSig = previousScreenSignature {
-                    if let currentSig = signaturesByDisplayID[prevID] {
-                        screenLooksUnchanged = (prevSig == currentSig)
-                    }
-                }
-                let previousActionChangedAnyVisibleScreen: Bool? = {
-                    guard let previousActionScreenSignaturesByDisplayID else { return nil }
-                    return Self.anyScreenshotChanged(
-                        previousSignaturesByDisplayID: previousActionScreenSignaturesByDisplayID,
-                        currentSignaturesByDisplayID: signaturesByDisplayID
-                    )
-                }()
-
-                if screenLooksUnchanged {
-                    consecutiveNoChangeCount += 1
-                    print("⚠️ Agent step \(stepIndex): screen looks unchanged since last action (\(consecutiveNoChangeCount) in a row)")
-                } else {
-                    consecutiveNoChangeCount = 0
-                }
-
-                // After two consecutive no-change turns, give up rather than
-                // grinding through the full step cap. The user said the click
-                // was a few pixels off and the model couldn't self-correct;
-                // this is the failure mode we want to short-circuit.
-                if consecutiveNoChangeCount >= maxConsecutiveNoChange {
-                    print("⏹️ Agent loop aborting — \(consecutiveNoChangeCount) consecutive no-change turns")
-                    let abortLine = "i tried clicking but the screen isn't responding. my coordinates are probably a few pixels off. could you click it once and i'll continue from there?"
-                    if shouldUseMainVoiceAndSpeech {
-                        do {
-                            try await elevenLabsTTSClient.speakText(abortLine)
-                        } catch { /* best effort */ }
-                    }
-                    currentAgentStatusText = abortLine
-                    finalAgentTaskState = .failed
-                    finalAgentTaskStatusText = abortLine
-                    lastDirective = .abort
-                    break
-                }
-
-                let labeledImages = screenCaptures.map { capture -> (data: Data, label: String) in
-                    let dimensionInfo = " (image dimensions: \(capture.screenshotWidth)x\(capture.screenshotHeight) pixels)"
-                    return (data: capture.imageData, label: capture.label + dimensionInfo)
-                }
-
-                // Per-step user prompt
-                let stepPrompt: String
-                if let forced = forcedNextPrompt {
-                    stepPrompt = forced
-                    forcedNextPrompt = nil
-                } else if stepIndex == 1 {
-                    stepPrompt = initialTranscript
-                } else if screenLooksUnchanged {
-                    stepPrompt = "the previous action did not visibly change the screen. do not use [CLICK] or [MOVE]. choose a terminal command with [SHELL:...] if terminal can complete the task, use [BROWSER:url] for web navigation, or [ABORT:reason] if you cannot continue safely."
-                } else if previousActionRequiresVerification, previousActionChangedAnyVisibleScreen == false {
-                    stepPrompt = previousActionWasToolCall
-                        ? "the previous MCP tool call completed, but none of the visible screens changed. do not say [DONE] yet. verify with a read-only MCP query if possible, or take a corrective action so the user can actually see the result. if you cannot confirm the change, use [ABORT:reason]."
-                        : "the previous action completed, but none of the visible screens changed. do not say [DONE] yet. verify the result or take a corrective action. if you cannot confirm the change, use [ABORT:reason]."
-                } else {
-                    stepPrompt = "the previous action has been performed. here is the new screenshot of the screen. decide the next action and end with [CONTINUE], [DONE], or [ABORT:reason]."
-                }
-
-                if shouldUseMainVoiceAndSpeech {
-                    streamingResponseText = ""
-                    displayResponseText = ""
-                    lastStreamingDisplayUpdateAt = .distantPast
-                }
-
-                let (fullResponseText, assistantToolCalls, _) = try await grokAPI.analyzeImageStreaming(
-                    images: labeledImages,
-                    systemPrompt: systemPrompt,
-                    conversationHistory: loopHistory,
-                    userPrompt: stepPrompt,
-                    tools: mcpToolsAsFunctions.isEmpty ? nil : mcpToolsAsFunctions,
-                    onTextChunk: { [weak self] chunk in
-                        guard let self = self else { return }
-                        if shouldUseMainVoiceAndSpeech {
-                            self.appendStreamingResponseChunk(chunk)
-                        }
-                    }
-                )
-                let textFunctionCalls = Self.extractTextFunctionCalls(from: fullResponseText)
-                let normalizedToolCalls = (assistantToolCalls ?? []) + textFunctionCalls
-                let responseTextWithoutTextFunctionCalls = Self.stripTextFunctionCallMarkup(from: fullResponseText)
-                if !textFunctionCalls.isEmpty {
-                    print("🛠️ Agent parsed \(textFunctionCalls.count) text-encoded tool call(s)")
-                }
-                if shouldUseMainVoiceAndSpeech {
-                    displayResponseText = Self.displayTextForStreamingResponse(responseTextWithoutTextFunctionCalls)
-                }
-
-                guard !Task.isCancelled else {
-                    finalAgentTaskState = .cancelled
-                    return
-                }
-
-                // 1. Handle Tool Calls (Tier B)
-                if !normalizedToolCalls.isEmpty {
-                    print("🛠️ Agent: executing \(normalizedToolCalls.count) tool call(s)")
-
-                    var toolResults: [String] = []
-                    for toolCall in normalizedToolCalls {
-                        guard let function = toolCall["function"] as? [String: Any],
-                              let name = function["name"] as? String,
-                              let argumentsString = function["arguments"] as? String,
-                              let argumentsData = argumentsString.data(using: .utf8),
-                              let arguments = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
-                            continue
-                        }
-
-                        // Find which server owns this tool
-                        var executed = false
-                        for (serverId, tools) in availableMCPTools {
-                            if tools.contains(where: { $0.name == name }) {
-                                if let client = mcpClients[serverId] {
-                                    currentAgentStatusText = "Executing \(name)..."
-                                    updateActiveAgentTask(
-                                        id: agentTaskId,
-                                        state: .running,
-                                        statusText: "Using \(name)...",
-                                        stepIndex: stepIndex
-                                    )
-                                    do {
-                                        let result = try await client.callTool(name: name, arguments: arguments)
-                                        let trimmedResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        let resultForPrompt = trimmedResult.isEmpty
-                                            ? "completed with no returned content"
-                                            : trimmedResult
-                                        toolResults.append("Tool '\(name)' result: \(resultForPrompt)")
-                                        executed = true
-                                    } catch {
-                                        toolResults.append("Tool '\(name)' failed: \(error)")
-                                    }
-                                }
-                                break
-                            }
-                        }
-
-                        if !executed {
-                            toolResults.append("Tool '\(name)' not found in any active server.")
-                        }
-                    }
-
-                    // Inject tool results into loop history and continue to next turn immediately
-                    let resultSummary = toolResults.joined(separator: "\n\n")
-                    loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
-
-                    // Update the turn context for the next iteration (nudge the model to use the result)
-                    forcedNextPrompt = """
-                    Tool results:
-                    \(resultSummary)
-
-                    A tool call is not enough to finish the task. Check the new screenshot and verify the requested change is visible. If it is not visible, use a read-only tool query or take a corrective action. Only use [DONE] if the screenshot or a read-only tool result confirms the requested result exists.
-                    """
-                    previousActionRequiresVerification = true
-                    previousActionWasToolCall = true
-                    previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                    previousTargetScreenID = nil
-                    previousScreenSignature = nil
-                    print("🛠️ Tool execution complete, looping with results...")
-                    continue
-                }
-
-                let parsed = Self.parseAgentTurn(from: Self.stripReasoningTags(from: responseTextWithoutTextFunctionCalls))
-                lastDirective = parsed.directive
-
-                if let plan = parsed.plan, agentPlanText == nil {
-                    agentPlanText = plan
-                    updateActiveAgentTask(id: agentTaskId, state: .running, statusText: "Following the plan.", stepIndex: stepIndex)
-                    print("📋 Agent plan: \(plan)")
-                }
-
-                let trimmedSpoken = parsed.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedSpoken.isEmpty {
-                    currentAgentStatusText = trimmedSpoken
-                    updateActiveAgentTask(id: agentTaskId, state: .running, statusText: trimmedSpoken, stepIndex: stepIndex)
-                }
-
-                print("🤖 Agent step \(stepIndex)/\(Self.maxAgentLoopSteps) — directive: \(lastDirective), spoken: \"\(trimmedSpoken)\"")
-
-                if lastDirective == .done,
-                   previousActionRequiresVerification,
-                   previousActionWasToolCall,
-                   previousActionChangedAnyVisibleScreen == false {
-                    print("⚠️ Agent loop: rejecting [DONE] after tool call because no visible screen changed")
-                    lastDirective = .continue
-                    currentAgentStatusText = "Verifying the tool result..."
-                    updateActiveAgentTask(
-                        id: agentTaskId,
-                        state: .running,
-                        statusText: "Verifying the tool result...",
-                        stepIndex: stepIndex
-                    )
-                    loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
-                    forcedNextPrompt = """
-                    The previous MCP tool call reported a result, but the screenshots still do not show the requested change. Do not claim the task is done. Use a read-only MCP query to inspect the actual app state, or run a corrective action that makes the result visible. If verification fails, respond with [ABORT:reason].
-                    """
-                    continue
-                }
-
-                if let shellCommand = parsed.shellCommand {
-                    updateActiveAgentTask(id: agentTaskId, state: .running, statusText: "Running terminal command...", stepIndex: stepIndex)
-                    pendingShellCommand = shellCommand
-                    if shouldUseMainVoiceAndSpeech {
-                        voiceState = .idle
-                    }
-                    let shellResult = await computerUseExecutor.runWithCancelWindow(
-                        shellCommand,
-                        onCountdownTick: { [weak self] remaining in
-                            self?.pendingShellCountdownSeconds = remaining
-                        }
-                    )
-                    pendingShellCommand = nil
-                    pendingShellCountdownSeconds = 0
-                    lastShellOutput = shellResult.output
-                    updateActiveAgentTask(id: agentTaskId, state: .running, statusText: shellResult.summary, stepIndex: stepIndex)
-
-                    loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
-                    if lastDirective == .continue {
-                        forcedNextPrompt = """
-                        Terminal command:
-                        \(shellCommand)
-
-                        Terminal result:
-                        \(shellResult.summary)
-                        \(shellResult.output.isEmpty ? "" : "\nOutput:\n\(shellResult.output)")
-
-                        Based on the result and the new screenshot, decide the next step. Prefer another [SHELL] command if terminal can complete it.
-                        """
-                        previousActionRequiresVerification = true
-                        previousActionWasToolCall = false
-                        previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                        continue
-                    }
-                }
-
-                // Mouse automation is currently disabled. Keep parsing/logging
-                // model output, but do not post CGEvents.
-                if let mouseAction = parsed.mouseAction, let mouseCoord = parsed.mouseCoordinate {
-                    let target: CompanionScreenCapture? = {
-                        if let sn = parsed.mouseScreenNumber, sn >= 1 && sn <= screenCaptures.count {
-                            return screenCaptures[sn - 1]
-                        }
-                        return screenCaptures.first(where: { $0.isCursorScreen })
-                    }()
-                    if let target {
-                        let cgGlobal = convertScreenshotToCGGlobal(point: mouseCoord, targetScreenCapture: target)
-                        // Detailed accuracy log: model coord in image space →
-                        // image dims it was scored against → final global CG
-                        // coord. If a click misses, this trace makes it
-                        // obvious where the drift came from.
-                        print("🖱️ Agent \(mouseAction) — model (\(Int(mouseCoord.x)),\(Int(mouseCoord.y))) in image \(target.screenshotWidth)x\(target.screenshotHeight) → display \(target.displayWidthInPoints)x\(target.displayHeightInPoints) pts → CG (\(Int(cgGlobal.x)),\(Int(cgGlobal.y)))")
-                        if mouseAction == "click" {
-                            updateActiveAgentTask(id: agentTaskId, state: .running, statusText: "Click ignored; using terminal actions only.", stepIndex: stepIndex)
-                            print("🖱️ Agent click ignored because mouse automation is disabled")
-                        } else if mouseAction == "move" {
-                            updateActiveAgentTask(id: agentTaskId, state: .running, statusText: "Pointer move ignored; using terminal actions only.", stepIndex: stepIndex)
-                            print("🖱️ Agent move ignored because mouse automation is disabled")
-                        }
-                    }
-                }
-                for browserURL in parsed.browserURLs {
-                    if let url = URL(string: browserURL) {
-                        print("🌐 Agent open URL: \(browserURL)")
-                        updateActiveAgentTask(id: agentTaskId, state: .running, statusText: "Opening \(url.host ?? browserURL)...", stepIndex: stepIndex)
-                        NSWorkspace.shared.open(url)
-                        previousActionRequiresVerification = true
-                        previousActionWasToolCall = false
-                        previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                    }
-                }
-
-                // Speak the short status line for this turn. Don't await TTS
-                // playback to fully finish — let it overlap with the settle
-                // delay so the loop feels responsive. We do, however, wait
-                // for ElevenLabs to start streaming before continuing.
-                if shouldUseMainVoiceAndSpeech && !trimmedSpoken.isEmpty {
-                    do {
-                        try await elevenLabsTTSClient.speakText(trimmedSpoken)
-                        voiceState = .responding
-                    } catch {
-                        GererBuddyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ TTS error in agent loop: \(error)")
-                    }
-                }
-
-                // Append this turn's transcript+response to the loop history
-                // so the next turn has continuity. Use a short synthetic user
-                // string for steps after the first to keep token use sane.
-                let historyUserText = stepIndex == 1 ? initialTranscript : "(continue task)"
-                loopHistory.append((userPlaceholder: historyUserText, assistantResponse: trimmedSpoken))
-
-                // If the turn was a [CONTINUE] but Grok didn't actually emit
-                // an action, treat it as a stall and abort to avoid burning
-                // steps re-asking the same question.
-                if lastDirective == .continue && parsed.shellCommand == nil && parsed.mouseAction == nil && parsed.browserURLs.isEmpty {
-                    if previousActionRequiresVerification && previousActionChangedAnyVisibleScreen == false {
-                        print("⚠️ Agent loop: verification stalled with no visible change")
-                        finalAgentTaskState = .failed
-                        finalAgentTaskStatusText = trimmedSpoken.isEmpty
-                            ? "Could not verify the tool result."
-                            : trimmedSpoken
-                        lastDirective = .abort
-                        break
-                    }
-                    print("⚠️ Agent loop: [CONTINUE] with no action, treating as DONE to avoid stall")
-                    lastDirective = .done
-                    break
-                }
-
-                // Stash this turn's target screen ID and its signature so the
-                // NEXT turn can detect whether the action we just executed
-                // had any visible effect on THAT specific monitor.
-                if let mouseAction = parsed.mouseAction, let _ = parsed.mouseCoordinate {
-                    let target: CompanionScreenCapture? = {
-                        if let sn = parsed.mouseScreenNumber, sn >= 1 && sn <= screenCaptures.count {
-                            return screenCaptures[sn - 1]
-                        }
-                        return screenCaptures.first(where: { $0.isCursorScreen })
-                    }()
-                    if let target {
-                        previousTargetScreenID = target.displayID
-                        previousScreenSignature = signaturesByDisplayID[target.displayID]
-                    }
-                } else {
-                    // No action taken, clear tracking.
-                    previousTargetScreenID = nil
-                    previousScreenSignature = nil
-                }
-
-                if parsed.shellCommand == nil && parsed.browserURLs.isEmpty && parsed.mouseAction == nil {
-                    previousActionRequiresVerification = false
-                    previousActionWasToolCall = false
-                    previousActionScreenSignaturesByDisplayID = nil
-                } else if parsed.mouseAction != nil {
-                    previousActionRequiresVerification = true
-                    previousActionWasToolCall = false
-                    previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                }
-
-                // If we're going to loop again, wait for the UI to settle
-                // before re-screenshotting. Use the model's [WAIT:ms]
-                // override if present, else our default.
-                if lastDirective == .continue {
-                    let waitNanos: UInt64
-                    if let ms = parsed.waitOverrideMillis {
-                        let clamped = max(0, min(ms, 5_000))
-                        waitNanos = UInt64(clamped) * 1_000_000
-                    } else {
-                        waitNanos = Self.agentLoopSettleDelayNanos
-                    }
-                    try? await Task.sleep(nanoseconds: waitNanos)
-                }
-            } catch is CancellationError {
-                finalAgentTaskState = .cancelled
-                return
-            } catch {
-                GererBuddyAnalytics.trackResponseError(error: error.localizedDescription)
-                print("⚠️ Agent loop error on step \(stepIndex): \(error)")
-                finalAgentTaskState = .failed
-                finalAgentTaskStatusText = "Agent Mode hit an error."
-                if shouldUseMainVoiceAndSpeech {
-                    speakSystemFallbackForAPIError(error, context: "agent loop")
-                }
-                return
+        let runtime = AgentRuntime(
+            configuration: AgentRuntime.Configuration(
+                maxStepCount: Self.maxAgentLoopSteps,
+                settleDelayNanos: Self.agentLoopSettleDelayNanos,
+                shouldUseMainVoiceAndSpeech: shouldUseMainVoiceAndSpeech
+            ),
+            grokAPI: grokAPI,
+            computerUseExecutor: computerUseExecutor,
+            availableMCPTools: availableMCPTools,
+            mcpClients: mcpClients,
+            systemPrompt: buildSystemPrompt(includeTakeoverExtension: true),
+            initialHistory: sessionStore.recentTurnsForAPI().map { ($0.userTranscript, $0.assistantResponse) },
+            speakStatusLine: { [weak self] statusLine in
+                guard let self else { return }
+                try await self.elevenLabsTTSClient.speakText(statusLine)
+            },
+            openURL: { url in
+                NSWorkspace.shared.open(url)
+            },
+            handleEvent: { [weak self] event in
+                guard let self else { return }
+                self.handleAgentRuntimeEvent(event, taskId: agentTaskId)
             }
-        }
+        )
 
-        // Loop exit summary.
-        if stepIndex >= Self.maxAgentLoopSteps && lastDirective == .continue {
-            print("⏹️ Agent loop hit step cap of \(Self.maxAgentLoopSteps)")
+        do {
+            let result = try await runtime.run(initialTranscript: initialTranscript)
+            finalAgentTaskState = result.taskState
+            finalAgentTaskStatusText = result.statusText
+            firstIterationImageData = result.firstIterationImageData
+        } catch is CancellationError {
+            finalAgentTaskState = .cancelled
+            return
+        } catch {
+            GererBuddyAnalytics.trackResponseError(error: error.localizedDescription)
+            print("⚠️ Agent loop error: \(error)")
+            finalAgentTaskState = .failed
+            finalAgentTaskStatusText = "Agent Mode hit an error."
             if shouldUseMainVoiceAndSpeech {
-                do {
-                    try await elevenLabsTTSClient.speakText("stopping after \(Self.maxAgentLoopSteps) steps. ask again if you want me to keep going.")
-                } catch { /* ignore */ }
+                speakSystemFallbackForAPIError(error, context: "agent loop")
             }
-            finalAgentTaskState = .failed
-            finalAgentTaskStatusText = "Stopped after \(Self.maxAgentLoopSteps) steps."
-        } else if lastDirective == .abort {
-            finalAgentTaskState = .failed
-            finalAgentTaskStatusText = currentAgentStatusText.isEmpty ? "Task stopped." : currentAgentStatusText
-        } else {
-            finalAgentTaskState = .completed
-            finalAgentTaskStatusText = currentAgentStatusText.isEmpty ? "Task completed." : currentAgentStatusText
+            return
         }
 
-        // Persist the entire loop into the session log as one exchange
-        // (initial transcript + final spoken status), with the first
-        // iteration's cursor screenshot attached so the user can see
-        // what the buddy started from. Per-step turns would balloon
-        // history without adding much signal for replay.
-        let finalAssistantText = currentAgentStatusText.isEmpty ? "task completed" : currentAgentStatusText
+        let finalAssistantText = finalAgentTaskStatusText.isEmpty ? "task completed" : finalAgentTaskStatusText
         sessionStore.appendTurn(
             userTranscript: initialTranscript,
             assistantResponse: finalAssistantText,
@@ -2731,6 +2163,42 @@ final class CompanionManager: ObservableObject {
         if shouldUseMainVoiceAndSpeech && !Task.isCancelled {
             voiceState = .idle
             scheduleTransientHideIfNeeded()
+        }
+    }
+
+    private func handleAgentRuntimeEvent(_ event: AgentRuntimeEvent, taskId: UUID) {
+        switch event {
+        case .taskUpdated(let state, let statusText, let stepIndex):
+            updateActiveAgentTask(id: taskId, state: state, statusText: statusText, stepIndex: stepIndex)
+            if let stepIndex {
+                currentAgentStep = stepIndex
+            }
+        case .streamingResponseText(let text):
+            if text.isEmpty {
+                streamingResponseText = ""
+                lastStreamingDisplayUpdateAt = .distantPast
+            } else {
+                streamingResponseText = text
+                displayResponseText = Self.displayTextForStreamingResponse(text)
+            }
+        case .displayResponseText(let text):
+            displayResponseText = text
+        case .planText(let plan):
+            if agentPlanText == nil {
+                agentPlanText = plan
+            }
+        case .statusText(let statusText):
+            currentAgentStatusText = statusText
+        case .pendingShellCommand(let command):
+            pendingShellCommand = command
+        case .shellCountdown(let seconds):
+            pendingShellCountdownSeconds = seconds
+        case .shellOutput(let output):
+            lastShellOutput = output
+        case .voiceShouldReturnToIdle:
+            voiceState = .idle
+        case .voiceShouldRespond:
+            voiceState = .responding
         }
     }
 
@@ -2823,14 +2291,14 @@ final class CompanionManager: ObservableObject {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func appendStreamingResponseChunk(_ chunk: String) {
-        streamingResponseText += chunk
+    private func appendStreamingResponseChunk(_ accumulatedResponseText: String) {
+        streamingResponseText = accumulatedResponseText
 
         let now = Date()
         guard now.timeIntervalSince(lastStreamingDisplayUpdateAt) >= streamingDisplayUpdateMinimumInterval
-                || chunk.contains("[")
-                || chunk.contains("<think>")
-                || chunk.contains("</think>") else {
+                || accumulatedResponseText.contains("[")
+                || accumulatedResponseText.contains("<think>")
+                || accumulatedResponseText.contains("</think>") else {
             return
         }
 
@@ -2863,6 +2331,10 @@ final class CompanionManager: ObservableObject {
         "[SHELL",
         "<xai:function_call"
     ]
+
+    static var streamingDirectiveMarkersForAgentRuntime: [String] {
+        streamingDirectiveMarkers
+    }
 
     static func extractTextFunctionCalls(from responseText: String) -> [[String: Any]] {
         guard let functionCallRegex = try? NSRegularExpression(
