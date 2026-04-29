@@ -86,6 +86,7 @@ final class BuddySessionStore: ObservableObject {
     /// back to the model on each API call. Older turns persist on disk
     /// but don't pay token cost.
     static let maxReplayedTurns: Int = 10
+    private static let compactedHistoryTurnCount: Int = 6
 
     private let storeURL: URL
     /// Root directory for per-turn JPEGs. Each session gets its own
@@ -197,8 +198,38 @@ final class BuddySessionStore: ObservableObject {
               let session = sessions.first(where: { $0.id == id }) else {
             return []
         }
-        let recent = session.turns.suffix(Self.maxReplayedTurns)
-        return recent.map { ($0.userTranscript, $0.assistantResponse) }
+        let turns = session.turns
+        guard turns.count > Self.maxReplayedTurns else {
+            return turns.map { ($0.userTranscript, $0.assistantResponse) }
+        }
+
+        let recentTurns = Array(turns.suffix(Self.compactedHistoryTurnCount))
+        let olderTurns = turns.dropLast(Self.compactedHistoryTurnCount)
+        let compactedSummary = Self.compactedSummary(from: Array(olderTurns))
+        return [(userTranscript: "Earlier conversation summary", assistantResponse: compactedSummary)]
+            + recentTurns.map { ($0.userTranscript, $0.assistantResponse) }
+    }
+
+    static func compactedSummary(from turns: [BuddySessionTurn]) -> String {
+        guard !turns.isEmpty else { return "" }
+        let summaries = turns.suffix(12).map { turn -> String in
+            let user = collapseForSummary(turn.userTranscript, limit: 90)
+            let assistant = collapseForSummary(turn.assistantResponse, limit: 120)
+            return "- User: \(user) | Buddy: \(assistant)"
+        }
+        let omittedCount = max(0, turns.count - summaries.count)
+        let prefix = omittedCount > 0 ? "Earlier \(omittedCount) turn(s) omitted.\n" : ""
+        return prefix + summaries.joined(separator: "\n")
+    }
+
+    private static func collapseForSummary(_ text: String, limit: Int) -> String {
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        let endIndex = collapsed.index(collapsed.startIndex, offsetBy: limit)
+        return String(collapsed[..<endIndex]) + "..."
     }
 
     /// Delete a session entirely (record + on-disk images). Used by

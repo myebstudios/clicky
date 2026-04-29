@@ -1341,8 +1341,39 @@ struct CompanionPanelView: View {
                     .foregroundColor(DS.Colors.textTertiary)
                     .lineLimit(3)
             }
+
+            if let task = companionManager.activeAgentTask, !task.timeline.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(task.timeline.suffix(5)) { entry in
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle()
+                                .fill(colorForAgentTimelineKind(entry.kind))
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 5)
+                            Text(entry.message)
+                                .font(.system(size: 10, weight: .regular))
+                                .foregroundColor(DS.Colors.textTertiary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.vertical, 4)
+    }
+
+    private func colorForAgentTimelineKind(_ kind: AgentTaskTimelineEntry.Kind) -> Color {
+        switch kind {
+        case .done:
+            return Color.green
+        case .abort, .error:
+            return DS.Colors.warning
+        case .verification:
+            return DS.Colors.accent
+        default:
+            return DS.Colors.textTertiary
+        }
     }
 
     // MARK: - MCP Apps & Tools Section

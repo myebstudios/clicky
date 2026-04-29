@@ -183,23 +183,146 @@ struct GererBuddyTests {
     @Test func screenshotChangeDetectorRequiresAtLeastOneDisplayChange() async throws {
         let firstDisplay = CGDirectDisplayID(1)
         let secondDisplay = CGDirectDisplayID(2)
-        let previousSignatures: [CGDirectDisplayID: CompanionManager.ScreenshotSignature] = [
-            firstDisplay: CompanionManager.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
-            secondDisplay: CompanionManager.ScreenshotSignature(byteCount: 200, samples: [4, 5, 6])
+        let previousSignatures: [CGDirectDisplayID: AgentRuntime.ScreenshotSignature] = [
+            firstDisplay: AgentRuntime.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
+            secondDisplay: AgentRuntime.ScreenshotSignature(byteCount: 200, samples: [4, 5, 6])
         ]
 
-        #expect(!CompanionManager.anyScreenshotChanged(
+        #expect(!AgentRuntime.anyScreenshotChanged(
             previousSignaturesByDisplayID: previousSignatures,
             currentSignaturesByDisplayID: previousSignatures
         ))
 
-        #expect(CompanionManager.anyScreenshotChanged(
+        #expect(AgentRuntime.anyScreenshotChanged(
             previousSignaturesByDisplayID: previousSignatures,
             currentSignaturesByDisplayID: [
-                firstDisplay: CompanionManager.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
-                secondDisplay: CompanionManager.ScreenshotSignature(byteCount: 201, samples: [4, 5, 6])
+                firstDisplay: AgentRuntime.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
+                secondDisplay: AgentRuntime.ScreenshotSignature(byteCount: 201, samples: [4, 5, 6])
             ]
         ))
+    }
+
+    @MainActor
+    @Test func agentTurnParserHandlesStructuredShellBrowserAndAbort() async throws {
+        let shellTurn = try AgentTurn.parse(from: """
+        {"spokenText":"checking files.","plan":"1) list files","directive":"continue","expectedOutcome":"files listed","action":{"type":"shell","command":"ls ~/Downloads"}}
+        """)
+        #expect(shellTurn.spokenText == "checking files.")
+        #expect(shellTurn.plan == "1) list files")
+        #expect(shellTurn.directive == .continue)
+        #expect(shellTurn.action == .shell(command: "ls ~/Downloads"))
+
+        let browserTurn = try AgentTurn.parse(from: """
+        {"spokenText":"opening it.","directive":"continue","action":{"type":"browser","url":"https://example.com"}}
+        """)
+        #expect(browserTurn.action == .browser(url: "https://example.com"))
+
+        let abortTurn = try AgentTurn.parse(from: """
+        {"spokenText":"i can't continue.","directive":"abort","action":{"type":"abort","reason":"login prompt"}}
+        """)
+        #expect(abortTurn.directive == .abort)
+        #expect(abortTurn.action == .abort(reason: "login prompt"))
+    }
+
+    @MainActor
+    @Test func agentTurnParserRejectsMalformedJSON() async throws {
+        do {
+            _ = try AgentTurn.parse(from: "checking files. [SHELL:ls]")
+            Issue.record("Expected malformed Agent Mode text to fail JSON parsing")
+        } catch {
+            #expect(true)
+        }
+    }
+
+    @MainActor
+    @Test func agentPolicyClassifiesShellAndMCPActions() async throws {
+        let policy = AgentToolPolicy(computerUseExecutor: ComputerUseExecutor())
+        #expect(policy.decision(for: .shell(command: "git status")) == .readOnly)
+        #expect(policy.decision(for: .shell(command: "git push")) == .requiresCountdown)
+
+        switch policy.decision(for: .shell(command: "sudo rm -rf /")) {
+        case .blocked(let reason):
+            #expect(reason.contains("sudo"))
+        default:
+            Issue.record("Expected sudo command to be blocked")
+        }
+
+        #expect(policy.decision(for: .mcpTool(name: "execute_blender_code", arguments: [:])) == .mutating)
+        #expect(policy.decision(for: .mcpTool(name: "list_scene", arguments: [:])) == .readOnly)
+    }
+
+    @MainActor
+    @Test func verifierRequiresChecksForMutatingOrExternalActions() async throws {
+        #expect(AgentVerifier.requiresVerification(for: .shell(command: "git push"), policyDecision: .requiresCountdown))
+        #expect(!AgentVerifier.requiresVerification(for: .shell(command: "git status"), policyDecision: .readOnly))
+        #expect(AgentVerifier.requiresVerification(for: .browser(url: "https://example.com"), policyDecision: .mutating))
+        #expect(AgentVerifier.requiresVerification(for: .mcpTool(name: "execute_blender_code", arguments: [:]), policyDecision: .mutating))
+        #expect(!AgentVerifier.requiresVerification(for: .done, policyDecision: .readOnly))
+    }
+
+    @MainActor
+    @Test func verifierAcceptsShellAndMCPResults() async throws {
+        let shellResult = ComputerUseResult(
+            outcome: .ran(exitStatus: 0),
+            output: "ok",
+            outputTruncated: false,
+            summary: "ran ok"
+        )
+        let shellVerification = AgentVerifier.verify(
+            executionResult: AgentActionExecutionResult(
+                action: .shell(command: "echo ok"),
+                policyDecision: .requiresCountdown,
+                shellResult: shellResult,
+                mcpResultText: nil,
+                mcpErrorText: nil,
+                openedBrowserURL: nil
+            ),
+            previousSignaturesByDisplayID: nil,
+            currentSignaturesByDisplayID: [:]
+        )
+        #expect(shellVerification.passed)
+
+        let mcpVerification = AgentVerifier.verify(
+            executionResult: AgentActionExecutionResult(
+                action: .mcpTool(name: "execute_blender_code", arguments: [:]),
+                policyDecision: .mutating,
+                shellResult: nil,
+                mcpResultText: "created cube",
+                mcpErrorText: nil,
+                openedBrowserURL: nil
+            ),
+            previousSignaturesByDisplayID: nil,
+            currentSignaturesByDisplayID: [:]
+        )
+        #expect(mcpVerification.passed)
+    }
+
+    @Test func workspaceContextLoadsFilesAndCapsOutput() async throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GererBuddyWorkspaceTest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let store = AgentWorkspaceStore(baseDirectory: tempDirectory)
+        let workspaceDirectory = tempDirectory.appendingPathComponent("AgentWorkspace")
+        try "prefers concise actions".write(
+            to: workspaceDirectory.appendingPathComponent("USER.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let context = store.contextForPrompt()
+        #expect(context.contains("USER.md"))
+        #expect(context.contains("prefers concise actions"))
+        #expect(context.count <= 6_040)
+    }
+
+    @Test func sessionCompactionSummarizesOlderTurnsDeterministically() async throws {
+        let turns = (1...14).map { index in
+            BuddySessionTurn(userTranscript: "user \(index)", assistantResponse: "assistant \(index)")
+        }
+        let summary = BuddySessionStore.compactedSummary(from: turns)
+        #expect(summary.contains("Earlier 2 turn(s) omitted."))
+        #expect(summary.contains("User: user 14"))
+        #expect(summary.contains("Buddy: assistant 14"))
     }
 
     @MainActor

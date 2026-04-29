@@ -4,7 +4,7 @@
 //
 //  Owns the bounded Agent Mode loop. CompanionManager remains responsible
 //  for app state, voice state, session persistence, and overlay UI; this
-//  runtime owns perceive -> model -> tool/action -> verify -> repeat.
+//  runtime owns perceive -> model -> structured action -> verify -> repeat.
 //
 
 import CoreGraphics
@@ -18,6 +18,7 @@ struct AgentRuntimeResult {
 
 enum AgentRuntimeEvent {
     case taskUpdated(state: BuddyAgentTaskState?, statusText: String?, stepIndex: Int?)
+    case timeline(AgentTaskTimelineEntry.Kind, String)
     case streamingResponseText(String)
     case displayResponseText(String)
     case planText(String)
@@ -41,25 +42,7 @@ final class AgentRuntime {
         let shouldUseMainVoiceAndSpeech: Bool
     }
 
-    private enum Directive {
-        case `continue`
-        case done
-        case abort
-    }
-
-    private struct ParsedTurn {
-        let spokenText: String
-        let mouseAction: String?
-        let mouseCoordinate: CGPoint?
-        let mouseScreenNumber: Int?
-        let browserURLs: [String]
-        let shellCommand: String?
-        let directive: Directive
-        let waitOverrideMillis: Int?
-        let plan: String?
-    }
-
-    private struct ScreenshotSignature: Equatable {
+    struct ScreenshotSignature: Equatable {
         let byteCount: Int
         let samples: [UInt64]
     }
@@ -67,10 +50,12 @@ final class AgentRuntime {
     private let configuration: Configuration
     private let grokAPI: GrokAPI
     private let computerUseExecutor: ComputerUseExecutor
+    private let toolPolicy: AgentToolPolicy
     private let availableMCPTools: [String: [MCPTool]]
     private let mcpClients: [String: MCPClient]
     private let systemPrompt: String
     private let initialHistory: [(userPlaceholder: String, assistantResponse: String)]
+    private let workspaceContext: String
     private let speakStatusLine: StatusSpeaker
     private let openURL: URLHandler
     private let handleEvent: EventHandler
@@ -83,6 +68,7 @@ final class AgentRuntime {
         mcpClients: [String: MCPClient],
         systemPrompt: String,
         initialHistory: [(userPlaceholder: String, assistantResponse: String)],
+        workspaceContext: String,
         speakStatusLine: @escaping StatusSpeaker,
         openURL: @escaping URLHandler,
         handleEvent: @escaping EventHandler
@@ -90,10 +76,12 @@ final class AgentRuntime {
         self.configuration = configuration
         self.grokAPI = grokAPI
         self.computerUseExecutor = computerUseExecutor
+        self.toolPolicy = AgentToolPolicy(computerUseExecutor: computerUseExecutor)
         self.availableMCPTools = availableMCPTools
         self.mcpClients = mcpClients
         self.systemPrompt = systemPrompt
         self.initialHistory = initialHistory
+        self.workspaceContext = workspaceContext
         self.speakStatusLine = speakStatusLine
         self.openURL = openURL
         self.handleEvent = handleEvent
@@ -105,40 +93,20 @@ final class AgentRuntime {
         var currentStatusText = ""
         var loopHistory = initialHistory
         var stepIndex = 0
-        var lastDirective: Directive = .continue
+        var shouldContinue = true
         var forcedNextPrompt: String?
         var firstIterationImageData: Data?
-
-        var previousTargetScreenID: CGDirectDisplayID?
-        var previousScreenSignature: ScreenshotSignature?
+        var previousActionRequiringVerification: AgentActionExecutionResult?
         var previousActionScreenSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature]?
-        var previousActionRequiresVerification = false
-        var previousActionWasToolCall = false
-        var consecutiveNoChangeCount = 0
-        let maxConsecutiveNoChange = 2
 
-        let mcpToolsAsFunctions = availableMCPTools.values.flatMap { $0 }.map { tool -> [String: Any] in
-            let toolParameters = tool.inputSchema.mapValues { $0.value }
-            return [
-                "type": "function",
-                "function": [
-                    "name": tool.name,
-                    "description": tool.description ?? "",
-                    "parameters": toolParameters.isEmpty ? [
-                        "type": "object",
-                        "properties": [:]
-                    ] : toolParameters
-                ]
-            ]
-        }
-
-        while stepIndex < configuration.maxStepCount && lastDirective == .continue && !Task.isCancelled {
+        while stepIndex < configuration.maxStepCount && shouldContinue && !Task.isCancelled {
             stepIndex += 1
             handleEvent(.taskUpdated(
                 state: stepIndex == 1 ? .planning : .running,
                 statusText: stepIndex == 1 ? "Looking at the screen..." : "Checking the result...",
                 stepIndex: stepIndex
             ))
+            handleEvent(.timeline(stepIndex == 1 ? .planning : .screenshot, stepIndex == 1 ? "Planning from current screen." : "Captured updated screen."))
 
             let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
             guard !Task.isCancelled else {
@@ -150,37 +118,26 @@ final class AgentRuntime {
                     ?? screenCaptures.first?.imageData
             }
 
-            let signaturesByDisplayID = Dictionary(uniqueKeysWithValues: screenCaptures.map { ($0.displayID, Self.makeScreenshotSignature(from: $0.imageData)) })
+            let currentSignaturesByDisplayID = Dictionary(uniqueKeysWithValues: screenCaptures.map { ($0.displayID, Self.makeScreenshotSignature(from: $0.imageData)) })
 
-            var screenLooksUnchanged = false
-            if stepIndex > 1, let previousTargetScreenID, let previousScreenSignature {
-                if let currentSignature = signaturesByDisplayID[previousTargetScreenID] {
-                    screenLooksUnchanged = (previousScreenSignature == currentSignature)
-                }
-            }
-
-            let previousActionChangedAnyVisibleScreen: Bool? = {
-                guard let previousActionScreenSignaturesByDisplayID else { return nil }
-                return Self.anyScreenshotChanged(
+            if let previousActionRequiringVerification {
+                let verificationResult = AgentVerifier.verify(
+                    executionResult: previousActionRequiringVerification,
                     previousSignaturesByDisplayID: previousActionScreenSignaturesByDisplayID,
-                    currentSignaturesByDisplayID: signaturesByDisplayID
+                    currentSignaturesByDisplayID: currentSignaturesByDisplayID
                 )
-            }()
+                handleEvent(.timeline(.verification, verificationResult.summary))
+                if verificationResult.passed {
+                    previousActionRequiringVerification = nil
+                    previousActionScreenSignaturesByDisplayID = nil
+                    self.handleEvent(.taskUpdated(state: .running, statusText: "Verified. Continuing...", stepIndex: stepIndex))
+                } else {
+                    forcedNextPrompt = """
+                    Verification failed: \(verificationResult.summary)
 
-            if screenLooksUnchanged {
-                consecutiveNoChangeCount += 1
-                print("⚠️ Agent step \(stepIndex): screen looks unchanged since last action (\(consecutiveNoChangeCount) in a row)")
-            } else {
-                consecutiveNoChangeCount = 0
-            }
-
-            if consecutiveNoChangeCount >= maxConsecutiveNoChange {
-                let abortLine = "i tried clicking but the screen isn't responding. my coordinates are probably a few pixels off. could you click it once and i'll continue from there?"
-                if configuration.shouldUseMainVoiceAndSpeech {
-                    try? await speakStatusLine(abortLine)
+                    Continue the same task. Choose a corrective structured action, or return an abort action if you cannot continue safely.
+                    """
                 }
-                handleEvent(.statusText(abortLine))
-                return AgentRuntimeResult(taskState: .failed, statusText: abortLine, firstIterationImageData: firstIterationImageData)
             }
 
             let labeledImages = screenCaptures.map { capture -> (data: Data, label: String) in
@@ -188,33 +145,25 @@ final class AgentRuntime {
                 return (data: capture.imageData, label: capture.label + dimensionInfo)
             }
 
-            let stepPrompt: String
-            if let currentForcedNextPrompt = forcedNextPrompt {
-                stepPrompt = currentForcedNextPrompt
-                forcedNextPrompt = nil
-            } else if stepIndex == 1 {
-                stepPrompt = initialTranscript
-            } else if screenLooksUnchanged {
-                stepPrompt = "the previous action did not visibly change the screen. do not use [CLICK] or [MOVE]. choose a terminal command with [SHELL:...] if terminal can complete the task, use [BROWSER:url] for web navigation, or [ABORT:reason] if you cannot continue safely."
-            } else if previousActionRequiresVerification, previousActionChangedAnyVisibleScreen == false {
-                stepPrompt = previousActionWasToolCall
-                    ? "the previous MCP tool call completed, but none of the visible screens changed. do not say [DONE] yet. verify with a read-only MCP query if possible, or take a corrective action so the user can actually see the result. if you cannot confirm the change, use [ABORT:reason]."
-                    : "the previous action completed, but none of the visible screens changed. do not say [DONE] yet. verify the result or take a corrective action. if you cannot confirm the change, use [ABORT:reason]."
-            } else {
-                stepPrompt = "the previous action has been performed. here is the new screenshot of the screen. decide the next action and end with [CONTINUE], [DONE], or [ABORT:reason]."
-            }
+            let userPrompt = stepPrompt(
+                initialTranscript: initialTranscript,
+                stepIndex: stepIndex,
+                forcedNextPrompt: forcedNextPrompt
+            )
+            forcedNextPrompt = nil
 
             if configuration.shouldUseMainVoiceAndSpeech {
                 handleEvent(.streamingResponseText(""))
                 handleEvent(.displayResponseText(""))
             }
 
-            let (fullResponseText, assistantToolCalls, _) = try await grokAPI.analyzeImageStreaming(
+            handleEvent(.timeline(.model, "Requesting next structured action."))
+            let (fullResponseText, _, _) = try await grokAPI.analyzeImageStreaming(
                 images: labeledImages,
                 systemPrompt: systemPrompt,
                 conversationHistory: loopHistory,
-                userPrompt: stepPrompt,
-                tools: mcpToolsAsFunctions.isEmpty ? nil : mcpToolsAsFunctions,
+                userPrompt: userPrompt,
+                tools: nil,
                 onTextChunk: { [weak self] chunk in
                     guard let self else { return }
                     if self.configuration.shouldUseMainVoiceAndSpeech {
@@ -222,166 +171,39 @@ final class AgentRuntime {
                     }
                 }
             )
-
-            let textFunctionCalls = Self.extractTextFunctionCalls(from: fullResponseText)
-            let normalizedToolCalls = (assistantToolCalls ?? []) + textFunctionCalls
-            let responseTextWithoutTextFunctionCalls = Self.stripTextFunctionCallMarkup(from: fullResponseText)
-            if !textFunctionCalls.isEmpty {
-                print("🛠️ Agent parsed \(textFunctionCalls.count) text-encoded tool call(s)")
-            }
-            if configuration.shouldUseMainVoiceAndSpeech {
-                handleEvent(.displayResponseText(Self.displayTextForStreamingResponse(responseTextWithoutTextFunctionCalls)))
-            }
+            handleEvent(.displayResponseText(Self.displayTextForStreamingResponse(fullResponseText)))
 
             guard !Task.isCancelled else {
                 return AgentRuntimeResult(taskState: .cancelled, statusText: "Task cancelled.", firstIterationImageData: firstIterationImageData)
             }
 
-            if !normalizedToolCalls.isEmpty {
-                var toolResults: [String] = []
-                for toolCall in normalizedToolCalls {
-                    guard let function = toolCall["function"] as? [String: Any],
-                          let name = function["name"] as? String,
-                          let argumentsString = function["arguments"] as? String,
-                          let argumentsData = argumentsString.data(using: .utf8),
-                          let arguments = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
-                        continue
-                    }
-
-                    var executed = false
-                    for (serverId, tools) in availableMCPTools where tools.contains(where: { $0.name == name }) {
-                        if let client = mcpClients[serverId] {
-                            handleEvent(.statusText("Executing \(name)..."))
-                            handleEvent(.taskUpdated(state: .running, statusText: "Using \(name)...", stepIndex: stepIndex))
-                            do {
-                                let result = try await client.callTool(name: name, arguments: arguments)
-                                let trimmedResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
-                                toolResults.append("Tool '\(name)' result: \(trimmedResult.isEmpty ? "completed with no returned content" : trimmedResult)")
-                                executed = true
-                            } catch {
-                                toolResults.append("Tool '\(name)' failed: \(error)")
-                            }
-                        }
-                        break
-                    }
-
-                    if !executed {
-                        toolResults.append("Tool '\(name)' not found in any active server.")
-                    }
-                }
-
-                loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
+            let agentTurn: AgentTurn
+            do {
+                agentTurn = try AgentTurn.parse(from: fullResponseText)
+            } catch {
+                handleEvent(.timeline(.error, "Model returned invalid Agent Mode JSON."))
+                loopHistory.append((userPlaceholder: userPrompt, assistantResponse: fullResponseText))
                 forcedNextPrompt = """
-                Tool results:
-                \(toolResults.joined(separator: "\n\n"))
-
-                A tool call is not enough to finish the task. Check the new screenshot and verify the requested change is visible. If it is not visible, use a read-only MCP query or take a corrective action. Only use [DONE] if the screenshot or a read-only tool result confirms the requested result exists.
+                Your previous response was not valid Agent Mode JSON. Return exactly one JSON object using the required schema. Do not include markdown or tags.
                 """
-                previousActionRequiresVerification = true
-                previousActionWasToolCall = true
-                previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                previousTargetScreenID = nil
-                previousScreenSignature = nil
                 continue
             }
 
-            let parsed = Self.parseAgentTurn(from: Self.stripReasoningTags(from: responseTextWithoutTextFunctionCalls))
-            lastDirective = parsed.directive
-
-            if let plan = parsed.plan {
+            if let plan = agentTurn.plan, !plan.isEmpty {
                 handleEvent(.planText(plan))
-                handleEvent(.taskUpdated(state: .running, statusText: "Following the plan.", stepIndex: stepIndex))
+                handleEvent(.timeline(.planning, plan))
             }
 
-            let trimmedSpoken = parsed.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedSpoken.isEmpty {
-                currentStatusText = trimmedSpoken
-                handleEvent(.statusText(trimmedSpoken))
-                handleEvent(.taskUpdated(state: .running, statusText: trimmedSpoken, stepIndex: stepIndex))
+            let spokenText = agentTurn.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spokenText.isEmpty {
+                currentStatusText = spokenText
+                handleEvent(.statusText(spokenText))
+                handleEvent(.taskUpdated(state: .running, statusText: spokenText, stepIndex: stepIndex))
             }
 
-            print("🤖 Agent step \(stepIndex)/\(configuration.maxStepCount) — directive: \(lastDirective), spoken: \"\(trimmedSpoken)\"")
-
-            if lastDirective == .done,
-               previousActionRequiresVerification,
-               previousActionWasToolCall,
-               previousActionChangedAnyVisibleScreen == false {
-                lastDirective = .continue
-                handleEvent(.statusText("Verifying the tool result..."))
-                handleEvent(.taskUpdated(state: .running, statusText: "Verifying the tool result...", stepIndex: stepIndex))
-                loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
-                forcedNextPrompt = """
-                The previous MCP tool call reported a result, but the screenshots still do not show the requested change. Do not claim the task is done. Use a read-only MCP query to inspect the actual app state, or run a corrective action that makes the result visible. If verification fails, respond with [ABORT:reason].
-                """
-                continue
-            }
-
-            if let shellCommand = parsed.shellCommand {
-                handleEvent(.taskUpdated(state: .running, statusText: "Running terminal command...", stepIndex: stepIndex))
-                handleEvent(.pendingShellCommand(shellCommand))
-                if configuration.shouldUseMainVoiceAndSpeech {
-                    handleEvent(.voiceShouldReturnToIdle)
-                }
-                let shellResult = await computerUseExecutor.runWithCancelWindow(
-                    shellCommand,
-                    onCountdownTick: { [weak self] remaining in
-                        self?.handleEvent(.shellCountdown(remaining))
-                    }
-                )
-                handleEvent(.pendingShellCommand(nil))
-                handleEvent(.shellCountdown(0))
-                handleEvent(.shellOutput(shellResult.output))
-                handleEvent(.taskUpdated(state: .running, statusText: shellResult.summary, stepIndex: stepIndex))
-
-                loopHistory.append((userPlaceholder: stepPrompt, assistantResponse: responseTextWithoutTextFunctionCalls))
-                if lastDirective == .continue {
-                    forcedNextPrompt = """
-                    Terminal command:
-                    \(shellCommand)
-
-                    Terminal result:
-                    \(shellResult.summary)
-                    \(shellResult.output.isEmpty ? "" : "\nOutput:\n\(shellResult.output)")
-
-                    Based on the result and the new screenshot, decide the next step. Prefer another [SHELL] command if terminal can complete it.
-                    """
-                    previousActionRequiresVerification = true
-                    previousActionWasToolCall = false
-                    previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                    continue
-                }
-            }
-
-            if let mouseAction = parsed.mouseAction, let mouseCoordinate = parsed.mouseCoordinate {
-                let target: CompanionScreenCapture? = {
-                    if let screenNumber = parsed.mouseScreenNumber, screenNumber >= 1 && screenNumber <= screenCaptures.count {
-                        return screenCaptures[screenNumber - 1]
-                    }
-                    return screenCaptures.first(where: { $0.isCursorScreen })
-                }()
-                if let target {
-                    let cgGlobal = Self.convertScreenshotToCGGlobal(point: mouseCoordinate, targetScreenCapture: target)
-                    print("🖱️ Agent \(mouseAction) ignored — model (\(Int(mouseCoordinate.x)),\(Int(mouseCoordinate.y))) in image \(target.screenshotWidth)x\(target.screenshotHeight) → CG (\(Int(cgGlobal.x)),\(Int(cgGlobal.y)))")
-                    let status = mouseAction == "click"
-                        ? "Click ignored; using terminal actions only."
-                        : "Pointer move ignored; using terminal actions only."
-                    handleEvent(.taskUpdated(state: .running, statusText: status, stepIndex: stepIndex))
-                }
-            }
-
-            for browserURL in parsed.browserURLs {
-                if let url = URL(string: browserURL) {
-                    handleEvent(.taskUpdated(state: .running, statusText: "Opening \(url.host ?? browserURL)...", stepIndex: stepIndex))
-                    openURL(url)
-                    previousActionRequiresVerification = true
-                    previousActionWasToolCall = false
-                    previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
-                }
-            }
-
-            if configuration.shouldUseMainVoiceAndSpeech && !trimmedSpoken.isEmpty {
+            if configuration.shouldUseMainVoiceAndSpeech && !spokenText.isEmpty {
                 do {
-                    try await speakStatusLine(trimmedSpoken)
+                    try await speakStatusLine(spokenText)
                     handleEvent(.voiceShouldRespond)
                 } catch {
                     GererBuddyAnalytics.trackTTSError(error: error.localizedDescription)
@@ -389,69 +211,58 @@ final class AgentRuntime {
                 }
             }
 
-            let historyUserText = stepIndex == 1 ? initialTranscript : "(continue task)"
-            loopHistory.append((userPlaceholder: historyUserText, assistantResponse: trimmedSpoken))
+            loopHistory.append((userPlaceholder: stepIndex == 1 ? initialTranscript : "(continue task)", assistantResponse: fullResponseText))
 
-            if lastDirective == .continue && parsed.shellCommand == nil && parsed.mouseAction == nil && parsed.browserURLs.isEmpty {
-                if previousActionRequiresVerification && previousActionChangedAnyVisibleScreen == false {
-                    finalTaskState = .failed
-                    finalStatusText = trimmedSpoken.isEmpty ? "Could not verify the tool result." : trimmedSpoken
-                    lastDirective = .abort
-                    break
-                }
-                lastDirective = .done
-                break
-            }
+            let action = normalizedAction(from: agentTurn)
+            let hadUnverifiedActionBeforeCurrentAction = previousActionRequiringVerification != nil
+            let actionResult = await execute(action: action, currentSignaturesByDisplayID: currentSignaturesByDisplayID, stepIndex: stepIndex)
 
-            if let _ = parsed.mouseAction, let _ = parsed.mouseCoordinate {
-                let target: CompanionScreenCapture? = {
-                    if let screenNumber = parsed.mouseScreenNumber, screenNumber >= 1 && screenNumber <= screenCaptures.count {
-                        return screenCaptures[screenNumber - 1]
-                    }
-                    return screenCaptures.first(where: { $0.isCursorScreen })
-                }()
-                if let target {
-                    previousTargetScreenID = target.displayID
-                    previousScreenSignature = signaturesByDisplayID[target.displayID]
-                }
-            } else {
-                previousTargetScreenID = nil
-                previousScreenSignature = nil
-            }
-
-            if parsed.shellCommand == nil && parsed.browserURLs.isEmpty && parsed.mouseAction == nil {
-                previousActionRequiresVerification = false
-                previousActionWasToolCall = false
+            if AgentVerifier.requiresVerification(for: action, policyDecision: actionResult.policyDecision) {
+                previousActionRequiringVerification = actionResult
+                previousActionScreenSignaturesByDisplayID = currentSignaturesByDisplayID
+            } else if !hadUnverifiedActionBeforeCurrentAction {
+                previousActionRequiringVerification = nil
                 previousActionScreenSignaturesByDisplayID = nil
-            } else if parsed.mouseAction != nil {
-                previousActionRequiresVerification = true
-                previousActionWasToolCall = false
-                previousActionScreenSignaturesByDisplayID = signaturesByDisplayID
             }
 
-            if lastDirective == .continue {
-                let waitNanos: UInt64
-                if let waitOverrideMillis = parsed.waitOverrideMillis {
-                    waitNanos = UInt64(max(0, min(waitOverrideMillis, 5_000))) * 1_000_000
+            switch action {
+            case .done:
+                if hadUnverifiedActionBeforeCurrentAction {
+                    forcedNextPrompt = "The previous action still needs verification. Continue with a read-only verification action before returning done."
+                    shouldContinue = true
                 } else {
-                    waitNanos = configuration.settleDelayNanos
+                    handleEvent(.timeline(.done, "Task completed."))
+                    finalTaskState = .completed
+                    finalStatusText = currentStatusText.isEmpty ? "Task completed." : currentStatusText
+                    shouldContinue = false
                 }
+            case .abort(let reason):
+                let abortStatusText = reason.isEmpty ? (currentStatusText.isEmpty ? "Task stopped." : currentStatusText) : reason
+                handleEvent(.timeline(.abort, abortStatusText))
+                finalTaskState = .failed
+                finalStatusText = abortStatusText
+                shouldContinue = false
+            default:
+                shouldContinue = agentTurn.directive == .continue
+                if !shouldContinue {
+                    finalTaskState = agentTurn.directive == .abort ? .failed : .completed
+                    finalStatusText = currentStatusText.isEmpty ? "Task completed." : currentStatusText
+                }
+            }
+
+            if shouldContinue {
+                let waitNanos = waitDuration(for: action)
                 try? await Task.sleep(nanoseconds: waitNanos)
             }
         }
 
-        if stepIndex >= configuration.maxStepCount && lastDirective == .continue {
+        if stepIndex >= configuration.maxStepCount && shouldContinue {
             if configuration.shouldUseMainVoiceAndSpeech {
                 try? await speakStatusLine("stopping after \(configuration.maxStepCount) steps. ask again if you want me to keep going.")
             }
             finalTaskState = .failed
             finalStatusText = "Stopped after \(configuration.maxStepCount) steps."
-        } else if lastDirective == .abort {
-            finalTaskState = .failed
-            finalStatusText = currentStatusText.isEmpty ? "Task stopped." : currentStatusText
-        } else {
-            finalTaskState = .completed
-            finalStatusText = currentStatusText.isEmpty ? "Task completed." : currentStatusText
+            handleEvent(.timeline(.abort, finalStatusText))
         }
 
         return AgentRuntimeResult(
@@ -461,59 +272,148 @@ final class AgentRuntime {
         )
     }
 
-    private static func parseAgentTurn(from responseText: String) -> ParsedTurn {
-        var working = responseText
-        var planText: String?
-        if let planRegex = try? NSRegularExpression(pattern: #"\[PLAN:\s*(.+?)\]"#, options: [.dotMatchesLineSeparators]),
-           let match = planRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            if let bodyRange = Range(match.range(at: 1), in: working) {
-                planText = String(working[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+    private func stepPrompt(
+        initialTranscript: String,
+        stepIndex: Int,
+        forcedNextPrompt: String?
+    ) -> String {
+        var parts: [String] = []
+        if !workspaceContext.isEmpty {
+            parts.append(workspaceContext)
+        }
+        let toolContext = mcpToolContextForPrompt()
+        if !toolContext.isEmpty {
+            parts.append(toolContext)
+        }
+        if let forcedNextPrompt {
+            parts.append(forcedNextPrompt)
+        } else if stepIndex == 1 {
+            parts.append(initialTranscript)
+        } else {
+            parts.append("The previous action has been performed. Use the current screenshot and return the next structured Agent Mode JSON object.")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private func mcpToolContextForPrompt() -> String {
+        let toolLines = availableMCPTools
+            .flatMap { serverId, tools in
+                tools.map { tool in
+                    "- \(tool.name) (server: \(serverId)): \(tool.description ?? "no description")"
+                }
             }
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
-            }
+            .sorted()
+        guard !toolLines.isEmpty else { return "" }
+        return "available MCP tools for structured mcpTool actions:\n" + toolLines.joined(separator: "\n")
+    }
+
+    private func normalizedAction(from turn: AgentTurn) -> AgentAction {
+        if let action = turn.action {
+            return action
+        }
+        switch turn.directive {
+        case .continue:
+            return .wait(milliseconds: Int(configuration.settleDelayNanos / 1_000_000))
+        case .done:
+            return .done
+        case .abort:
+            return .abort(reason: turn.spokenText)
+        }
+    }
+
+    private func execute(
+        action: AgentAction,
+        currentSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature],
+        stepIndex: Int
+    ) async -> AgentActionExecutionResult {
+        let policyDecision = toolPolicy.decision(for: action)
+        switch policyDecision {
+        case .blocked(let reason):
+            handleEvent(.timeline(.error, "Blocked \(action.displayName): \(reason)"))
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: reason, openedBrowserURL: nil)
+        case .readOnly:
+            handleEvent(.timeline(.action, "\(action.displayName) is read-only."))
+        case .requiresCountdown:
+            handleEvent(.timeline(.action, "\(action.displayName) will run after countdown."))
+        case .mutating:
+            handleEvent(.timeline(.action, "\(action.displayName) may change app state."))
         }
 
-        var waitOverride: Int?
-        if let waitRegex = try? NSRegularExpression(pattern: #"\[WAIT:\s*(\d+)\s*\]"#, options: []),
-           let match = waitRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            if let valueRange = Range(match.range(at: 1), in: working) {
-                waitOverride = Int(working[valueRange])
+        switch action {
+        case .shell(let command):
+            handleEvent(.taskUpdated(state: .running, statusText: "Running terminal command...", stepIndex: stepIndex))
+            handleEvent(.pendingShellCommand(command))
+            if configuration.shouldUseMainVoiceAndSpeech {
+                handleEvent(.voiceShouldReturnToIdle)
             }
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
+            let shellResult = await computerUseExecutor.runWithCancelWindow(
+                command,
+                onCountdownTick: { [weak self] remaining in
+                    self?.handleEvent(.shellCountdown(remaining))
+                }
+            )
+            handleEvent(.pendingShellCommand(nil))
+            handleEvent(.shellCountdown(0))
+            handleEvent(.shellOutput(shellResult.output))
+            handleEvent(.taskUpdated(state: .running, statusText: shellResult.summary, stepIndex: stepIndex))
+            handleEvent(.timeline(.toolResult, shellResult.summary))
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: shellResult, mcpResultText: nil, mcpErrorText: nil, openedBrowserURL: nil)
+
+        case .browser(let urlString):
+            guard let url = URL(string: urlString) else {
+                let message = "Invalid browser URL."
+                handleEvent(.timeline(.error, message))
+                return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: message, openedBrowserURL: nil)
             }
+            handleEvent(.taskUpdated(state: .running, statusText: "Opening \(url.host ?? urlString)...", stepIndex: stepIndex))
+            openURL(url)
+            handleEvent(.timeline(.action, "Opened \(url.host ?? urlString)."))
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: nil, openedBrowserURL: url)
+
+        case .mcpTool(let name, let arguments):
+            let plainArguments = arguments.mapValues { $0.value }
+            guard let client = mcpClient(forToolNamed: name) else {
+                let message = "No active MCP server provides \(name)."
+                handleEvent(.timeline(.error, message))
+                return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: message, openedBrowserURL: nil)
+            }
+            do {
+                handleEvent(.taskUpdated(state: .running, statusText: "Using \(name)...", stepIndex: stepIndex))
+                let result = try await client.callTool(name: name, arguments: plainArguments)
+                let trimmedResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                handleEvent(.timeline(.toolResult, trimmedResult.isEmpty ? "\(name) completed." : "\(name): \(trimmedResult.prefix(160))"))
+                return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: trimmedResult, mcpErrorText: nil, openedBrowserURL: nil)
+            } catch {
+                let message = "\(name) failed: \(error.localizedDescription)"
+                handleEvent(.timeline(.error, message))
+                return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: message, openedBrowserURL: nil)
+            }
+
+        case .wait(let milliseconds):
+            let clampedMilliseconds = max(0, min(milliseconds, 5_000))
+            handleEvent(.timeline(.action, "Waiting \(clampedMilliseconds)ms."))
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: nil, openedBrowserURL: nil)
+
+        case .done:
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: nil, openedBrowserURL: nil)
+
+        case .abort(let reason):
+            return AgentActionExecutionResult(action: action, policyDecision: policyDecision, shellResult: nil, mcpResultText: nil, mcpErrorText: reason, openedBrowserURL: nil)
         }
+    }
 
-        var directive: Directive = .done
-        if let abortRegex = try? NSRegularExpression(pattern: #"\[ABORT(?::([^\]]+))?\]"#, options: []),
-           let match = abortRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)) {
-            directive = .abort
-            if let fullRange = Range(match.range, in: working) {
-                working.replaceSubrange(fullRange, with: "")
-            }
-        } else if working.range(of: "[CONTINUE]") != nil {
-            directive = .continue
-            working = working.replacingOccurrences(of: "[CONTINUE]", with: "")
-        } else if working.range(of: "[DONE]") != nil {
-            directive = .done
-            working = working.replacingOccurrences(of: "[DONE]", with: "")
+    private func waitDuration(for action: AgentAction) -> UInt64 {
+        if case .wait(let milliseconds) = action {
+            return UInt64(max(0, min(milliseconds, 5_000))) * 1_000_000
         }
+        return configuration.settleDelayNanos
+    }
 
-        let parsedTags = CompanionManager.parseResponseTags(from: working)
-        let shellCommand = CompanionManager.extractShellCommand(from: working)
-
-        return ParsedTurn(
-            spokenText: CompanionManager.stripShellTag(from: parsedTags.spokenText),
-            mouseAction: parsedTags.mouseAction,
-            mouseCoordinate: parsedTags.mouseCoordinate,
-            mouseScreenNumber: parsedTags.mouseScreenNumber,
-            browserURLs: parsedTags.browserURLs,
-            shellCommand: shellCommand,
-            directive: directive,
-            waitOverrideMillis: waitOverride,
-            plan: planText
-        )
+    private func mcpClient(forToolNamed toolName: String) -> MCPClient? {
+        for (serverId, tools) in availableMCPTools where tools.contains(where: { $0.name == toolName }) {
+            return mcpClients[serverId]
+        }
+        return nil
     }
 
     private static func makeScreenshotSignature(from data: Data) -> ScreenshotSignature {
@@ -536,7 +436,7 @@ final class AgentRuntime {
         return ScreenshotSignature(byteCount: count, samples: samples)
     }
 
-    private static func anyScreenshotChanged(
+    static func anyScreenshotChanged(
         previousSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature],
         currentSignaturesByDisplayID: [CGDirectDisplayID: ScreenshotSignature]
     ) -> Bool {
@@ -551,41 +451,8 @@ final class AgentRuntime {
         return false
     }
 
-    private static func convertScreenshotToCGGlobal(point: CGPoint, targetScreenCapture: CompanionScreenCapture) -> CGPoint {
-        let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidth)
-        let screenshotHeight = CGFloat(targetScreenCapture.screenshotHeight)
-        let cgDisplayFrame = targetScreenCapture.cgDisplayFrame
-
-        let clampedX = max(0, min(point.x, screenshotWidth))
-        let clampedY = max(0, min(point.y, screenshotHeight))
-        let displayLocalX = clampedX * (cgDisplayFrame.width / screenshotWidth)
-        let displayLocalY = clampedY * (cgDisplayFrame.height / screenshotHeight)
-
-        return CGPoint(
-            x: displayLocalX + cgDisplayFrame.origin.x,
-            y: displayLocalY + cgDisplayFrame.origin.y
-        )
-    }
-
     private static func displayTextForStreamingResponse(_ responseText: String) -> String {
-        var filteredText = CompanionManager.stripReasoningTags(from: responseText)
-        for marker in CompanionManager.streamingDirectiveMarkersForAgentRuntime {
-            if let markerRange = filteredText.range(of: marker) {
-                filteredText = String(filteredText[..<markerRange.lowerBound])
-            }
-        }
+        let filteredText = CompanionManager.stripReasoningTags(from: responseText)
         return filteredText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func stripReasoningTags(from text: String) -> String {
-        CompanionManager.stripReasoningTags(from: text)
-    }
-
-    private static func extractTextFunctionCalls(from responseText: String) -> [[String: Any]] {
-        CompanionManager.extractTextFunctionCalls(from: responseText)
-    }
-
-    private static func stripTextFunctionCallMarkup(from responseText: String) -> String {
-        CompanionManager.stripTextFunctionCallMarkup(from: responseText)
     }
 }

@@ -1149,6 +1149,13 @@ private struct WorkerBuddyView: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundColor(DS.Colors.textTertiary)
                 }
+
+                if let latestTimelineEntry = task.timeline.last {
+                    Text(latestTimelineEntry.message)
+                        .font(.system(size: 9, weight: .regular))
+                        .foregroundColor(DS.Colors.textTertiary)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: 190, alignment: .leading)
         }

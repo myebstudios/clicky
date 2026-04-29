@@ -63,6 +63,27 @@ struct AnyCodable: Codable {
     }
 }
 
+extension AnyCodable: Equatable {
+    static func == (lhs: AnyCodable, rhs: AnyCodable) -> Bool {
+        switch (lhs.value, rhs.value) {
+        case (let left as String, let right as String):
+            return left == right
+        case (let left as Int, let right as Int):
+            return left == right
+        case (let left as Double, let right as Double):
+            return left == right
+        case (let left as Bool, let right as Bool):
+            return left == right
+        case (_ as NSNull, _ as NSNull):
+            return true
+        default:
+            let leftDescription = String(describing: lhs.value)
+            let rightDescription = String(describing: rhs.value)
+            return leftDescription == rightDescription
+        }
+    }
+}
+
 extension MCPTool {
     enum CodingKeys: String, CodingKey { case name, description, inputSchema }
 

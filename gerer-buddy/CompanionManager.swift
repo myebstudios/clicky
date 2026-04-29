@@ -39,6 +39,32 @@ enum BuddyRequestIntent: Equatable {
     case singleTurnAction
 }
 
+struct AgentTaskTimelineEntry: Identifiable, Equatable {
+    enum Kind: String, Equatable {
+        case planning
+        case screenshot
+        case model
+        case action
+        case toolResult
+        case verification
+        case done
+        case abort
+        case error
+    }
+
+    let id: UUID
+    let timestamp: Date
+    let kind: Kind
+    let message: String
+
+    init(id: UUID = UUID(), timestamp: Date = Date(), kind: Kind, message: String) {
+        self.id = id
+        self.timestamp = timestamp
+        self.kind = kind
+        self.message = message
+    }
+}
+
 struct BuddyAgentTask: Identifiable, Equatable {
     let id: UUID
     let startedAt: Date
@@ -47,6 +73,7 @@ struct BuddyAgentTask: Identifiable, Equatable {
     var state: BuddyAgentTaskState
     var stepIndex: Int
     var maxStepCount: Int
+    var timeline: [AgentTaskTimelineEntry] = []
 }
 
 /// Connection status for an MCP server.
@@ -169,6 +196,8 @@ final class CompanionManager: ObservableObject {
     /// `BuddySessionStore.maxReplayedTurns`), and the panel's Sessions
     /// tab reads this to render history across launches.
     let sessionStore = BuddySessionStore()
+
+    private let agentWorkspaceStore = AgentWorkspaceStore()
 
     /// The currently running AI response task, if any. Cancelled when the user
     /// speaks again so a new response can begin immediately.
@@ -1182,30 +1211,37 @@ final class CompanionManager: ObservableObject {
     """
 
     /// Additional system-prompt section appended only when Agent Mode is on
-    /// AND the user request looks actionable. Tells Grok to run a single-action
-    /// per turn, end with a directive ([CONTINUE]/[DONE]/[ABORT]), and to plan
-    /// the full sequence on the very first turn.
+    /// AND the user request looks actionable. Tells Grok to return one
+    /// structured JSON action per turn and to plan the full sequence on
+    /// the very first turn.
     private static let mouseTakeoverSystemPromptExtension = """
 
     agent mode (active for this request):
-    the user has enabled Agent Mode and asked you to perform a task on their screen. you and the app will work together in a loop:
+    the user has enabled Agent Mode and asked you to perform a task on their screen. you and the app will work together in a loop. Agent Mode uses STRUCTURED JSON ONLY:
     - each turn you receive the current screenshots. screen1 is the user's ACTIVE screen (the one their cursor is on). focus there unless the task clearly involves another screen.
-    - each turn output AT MOST ONE action tag: a single [SHELL:command] or [BROWSER:url]. do not emit [CLICK] or [MOVE]; mouse clicking is disabled for now because coordinate clicks are unreliable.
-    - end every turn with EXACTLY ONE of these directives: [CONTINUE] (more steps needed — the app will re-screenshot and call you again), [DONE] (task complete), or [ABORT:reason] (you can't or shouldn't continue — give a short reason in plain words).
-    - on the VERY FIRST turn of the task, also include [PLAN: 1) ...; 2) ...; 3) ...] before your action tag. this is the user-visible plan. make it specific enough to show the exact steps and tools you expect to use. on subsequent turns, do not repeat the plan.
+    - output exactly one JSON object. do not include markdown fences, prose outside the JSON, [SHELL], [BROWSER], [CONTINUE], [DONE], [ABORT], [CLICK], or [MOVE].
+    - schema: {"spokenText":"short sentence for the user","plan":"optional first-turn plan","directive":"continue|done|abort","expectedOutcome":"optional verification target","action":{"type":"shell|browser|mcpTool|wait|done|abort", ...}}
+    - shell action: {"type":"shell","command":"open -a Safari"}
+    - browser action: {"type":"browser","url":"https://example.com"}
+    - mcp tool action: {"type":"mcpTool","name":"tool_name","arguments":{"key":"value"}}
+    - wait action: {"type":"wait","milliseconds":800}
+    - done action: {"type":"done"}
+    - abort action: {"type":"abort","reason":"short reason"}
+    - each turn output AT MOST ONE action. do not use mouse actions; coordinate clicking is disabled for now because coordinates are unreliable.
+    - on the VERY FIRST turn of the task, include a user-visible plan string. on subsequent turns, omit the plan unless the plan changed.
     - between turns the screen will change because of the action you just took. read the new screenshot carefully before deciding the next step.
-    - after any MCP tool call or shell/browser action that changes an external app, do not say [DONE] just because the tool returned. verify the result in the new screenshot, or use a read-only MCP/tool query to confirm the object/state exists. if you cannot see or confirm the change, continue with a corrective action or [ABORT:reason].
-    - for Blender scene edits, [DONE] is only allowed after you can see the object in the viewport or a read-only Blender query confirms it exists in the scene. if a cube should exist but is not visible, query the scene or create/select/frame it before claiming success.
+    - after any MCP tool call or shell/browser action that changes an external app, do not return done just because the tool returned. verify the result in the new screenshot, or use a read-only MCP/tool query to confirm the object/state exists. if you cannot see or confirm the change, continue with a corrective action or abort.
+    - for Blender scene edits, done is only allowed after you can see the object in the viewport or a read-only Blender query confirms it exists in the scene. if a cube should exist but is not visible, query the scene or create/select/frame it before claiming success.
     - speak ONE short sentence per turn — what you are about to do, like "opening system settings" or "clicking save". do not narrate the whole plan every turn.
-    - if the screen looks unexpected (a modal blocked you, the wrong app is focused, a login prompt appeared), prefer [ABORT:reason] over guessing. it is much better to stop and tell the user than to click somewhere wrong.
+    - if the screen looks unexpected (a modal blocked you, the wrong app is focused, a login prompt appeared), prefer an abort action over guessing.
     - the user can interrupt you at any time by pressing the hotkey. assume they are watching.
-    - do not perform irreversible actions (deleting files, sending messages, making purchases) without an extremely clear instruction from the user. if in doubt, [ABORT].
+    - do not perform irreversible actions (deleting files, sending messages, making purchases) without an extremely clear instruction from the user. if in doubt, abort.
 
-    examples of valid turns in Agent Mode:
-    - first turn: "opening system settings. [PLAN: 1) open system settings; 2) inspect the current pane; 3) report what changed] [SHELL:open -a \"System Settings\"] [CONTINUE]"
-    - middle turn: "revealing the file. [SHELL:file=$(mdfind \"kMDItemFSName == '*Project Brief*'c\" | head -n 1); if test -n \"$file\"; then open -R \"$file\"; else echo \"No matching file found\"; fi] [CONTINUE]"
-    - final turn: "done, volume is up. [DONE]"
-    - giving up: "i can't see the volume slider on this screen. [ABORT:slider not visible]"
+    examples of valid Agent Mode turns:
+    {"spokenText":"opening system settings.","plan":"1) open System Settings; 2) inspect the current pane; 3) report what changed","directive":"continue","expectedOutcome":"System Settings opens","action":{"type":"shell","command":"open -a \"System Settings\""}}
+    {"spokenText":"revealing the file.","directive":"continue","expectedOutcome":"Finder reveals the matching file","action":{"type":"shell","command":"file=$(mdfind \"kMDItemFSName == '*Project Brief*'c\" | head -n 1); if test -n \"$file\"; then open -R \"$file\"; else echo \"No matching file found\"; fi"}}
+    {"spokenText":"done, volume is up.","directive":"done","action":{"type":"done"}}
+    {"spokenText":"i can't see the volume slider on this screen.","directive":"abort","action":{"type":"abort","reason":"slider not visible"}}
     """
 
     private static let tutorialSystemPromptExtension = """
@@ -1324,13 +1360,17 @@ final class CompanionManager: ObservableObject {
         if includeTutorialExtension {
             prompt += Self.tutorialSystemPromptExtension
         }
-        if isComputerUseEnabled || includeTakeoverExtension {
+        if isComputerUseEnabled && !includeTakeoverExtension {
             prompt += Self.computerUseSystemPromptExtension
         }
         let activeNames = mcpRegistry.activeServerDisplayNames
         if !activeNames.isEmpty {
             let list = activeNames.joined(separator: ", ")
-            prompt += "\n\nactive integrations: the user has these MCP-enabled apps switched on: \(list). when the user asks you to do something inside one of those apps, prefer the provided tools when they directly complete the request. do not claim you changed an external app unless the relevant tool call succeeded. you may chain several tool calls if a single task needs more than one. after the tools run, briefly tell the user what you did in one short sentence."
+            if includeTakeoverExtension {
+                prompt += "\n\nactive integrations: the user has these MCP-enabled apps switched on: \(list). in Agent Mode, use structured mcpTool actions when they directly complete the request. use only one mcpTool action per turn. do not claim you changed an external app unless the relevant tool call succeeded and verification passed."
+            } else {
+                prompt += "\n\nactive integrations: the user has these MCP-enabled apps switched on: \(list). when the user asks you to do something inside one of those apps, prefer the provided tools when they directly complete the request. do not claim you changed an external app unless the relevant tool call succeeded. you may chain several tool calls if a single task needs more than one. after the tools run, briefly tell the user what you did in one short sentence."
+            }
             if activeNames.contains(where: { $0.localizedCaseInsensitiveContains("Affinity") }) {
                 prompt += "\n\naffinity integration rules: before using Affinity's execute_script tool in a session, call list_sdk_documentation or read_sdk_documentation_topic with filename \"preamble\", then read the relevant SDK docs such as application.js, document.js, nodes.js, commands.js, or dialog.js. Affinity scripts must run top-level executable code and should return useful output with console.log(). To list open documents, use require('/application') and app.documents.all."
             }
@@ -2021,7 +2061,8 @@ final class CompanionManager: ObservableObject {
         id expectedTaskId: UUID? = nil,
         state: BuddyAgentTaskState? = nil,
         statusText: String? = nil,
-        stepIndex: Int? = nil
+        stepIndex: Int? = nil,
+        timelineEntry: AgentTaskTimelineEntry? = nil
     ) {
         guard var task = activeAgentTask else { return }
         if let expectedTaskId, task.id != expectedTaskId { return }
@@ -2034,6 +2075,12 @@ final class CompanionManager: ObservableObject {
         }
         if let stepIndex {
             task.stepIndex = stepIndex
+        }
+        if let timelineEntry {
+            task.timeline.append(timelineEntry)
+            if task.timeline.count > 8 {
+                task.timeline.removeFirst(task.timeline.count - 8)
+            }
         }
         activeAgentTask = task
     }
@@ -2077,7 +2124,7 @@ final class CompanionManager: ObservableObject {
 
     /// Multi-step agent loop. Captures, calls Grok, executes one action,
     /// settles, re-captures, repeats — up to `maxAgentLoopSteps` iterations,
-    /// stopping on [DONE], [ABORT], or external cancellation.
+    /// stopping on structured done/abort actions or external cancellation.
     private func runAgentLoop(initialTranscript: String, shouldUseMainVoiceAndSpeech: Bool = true) async {
         let agentTaskId = startActiveAgentTask(for: initialTranscript)
         var finalAgentTaskState: BuddyAgentTaskState = .completed
@@ -2121,6 +2168,7 @@ final class CompanionManager: ObservableObject {
             mcpClients: mcpClients,
             systemPrompt: buildSystemPrompt(includeTakeoverExtension: true),
             initialHistory: sessionStore.recentTurnsForAPI().map { ($0.userTranscript, $0.assistantResponse) },
+            workspaceContext: agentWorkspaceStore.contextForPrompt(),
             speakStatusLine: { [weak self] statusLine in
                 guard let self else { return }
                 try await self.elevenLabsTTSClient.speakText(statusLine)
@@ -2173,6 +2221,11 @@ final class CompanionManager: ObservableObject {
             if let stepIndex {
                 currentAgentStep = stepIndex
             }
+        case .timeline(let kind, let message):
+            updateActiveAgentTask(
+                id: taskId,
+                timelineEntry: AgentTaskTimelineEntry(kind: kind, message: message)
+            )
         case .streamingResponseText(let text):
             if text.isEmpty {
                 streamingResponseText = ""
