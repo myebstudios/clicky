@@ -1,5 +1,5 @@
 {
-  "name": "clicky-proxy",
+  "name": "gerer-buddy-proxy",
   "private": true,
   "scripts": {
     "dev": "wrangler dev",

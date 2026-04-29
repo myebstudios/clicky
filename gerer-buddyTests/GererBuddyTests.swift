@@ -1,0 +1,247 @@
+//
+//  GererBuddyTests.swift
+//  gerer-buddyTests
+//
+//  Created by thorfinn on 3/2/26.
+//
+
+import Testing
+import CoreGraphics
+import Foundation
+@testable import Gerer_Buddy
+
+struct GererBuddyTests {
+
+    @Test func firstPermissionRequestUsesSystemPromptOnly() async throws {
+        let presentationDestination = WindowPositionManager.permissionRequestPresentationDestination(
+            hasPermissionNow: false,
+            hasAttemptedSystemPrompt: false
+        )
+
+        #expect(presentationDestination == .systemPrompt)
+    }
+
+    @Test func repeatedPermissionRequestOpensSystemSettings() async throws {
+        let presentationDestination = WindowPositionManager.permissionRequestPresentationDestination(
+            hasPermissionNow: false,
+            hasAttemptedSystemPrompt: true
+        )
+
+        #expect(presentationDestination == .systemSettings)
+    }
+
+    @Test func knownGrantedScreenRecordingPermissionSkipsTheGate() async throws {
+        let shouldTreatPermissionAsGranted = WindowPositionManager.shouldTreatScreenRecordingPermissionAsGrantedForSessionLaunch(
+            hasScreenRecordingPermissionNow: false,
+            hasPreviouslyConfirmedScreenRecordingPermission: true
+        )
+
+        #expect(shouldTreatPermissionAsGranted)
+    }
+
+    @MainActor
+    @Test func responseParserHandlesBrowserTagBeforeClickTag() async throws {
+        let result = CompanionManager.parseResponseTags(
+            from: "opening it. [BROWSER:https://example.com] [CLICK:120,240:open button:screen2] [POINT:none]"
+        )
+
+        #expect(result.spokenText == "opening it.")
+        #expect(result.browserURLs == ["https://example.com"])
+        #expect(result.mouseAction == "click")
+        #expect(result.mouseCoordinate?.x == 120)
+        #expect(result.mouseCoordinate?.y == 240)
+        #expect(result.mouseScreenNumber == 2)
+        #expect(result.coordinate == nil)
+        #expect(result.elementLabel == "none")
+    }
+
+    @MainActor
+    @Test func responseParserExtractsShellCommandWithoutSpokenTag() async throws {
+        let responseText = "checking downloads. [SHELL:ls ~/Downloads]"
+
+        #expect(CompanionManager.extractShellCommand(from: responseText) == "ls ~/Downloads")
+        #expect(CompanionManager.stripShellTag(from: responseText) == "checking downloads.")
+    }
+
+    @MainActor
+    @Test func requestIntentClassifierSeparatesAdviceTutorialAndWorkerTasks() async throws {
+        #expect(CompanionManager.classifyRequestIntent(transcript: "how do i make this design better") == .conversationalQuestion)
+        #expect(CompanionManager.classifyRequestIntent(transcript: "how do i add a cube to this scene") == .guidedTutorial)
+        #expect(CompanionManager.classifyRequestIntent(transcript: "organize my Documents folder") == .backgroundSystemTask)
+        #expect(CompanionManager.classifyRequestIntent(transcript: "open Slack") == .backgroundSystemTask)
+        #expect(CompanionManager.classifyRequestIntent(transcript: "what is this button?") == .conversationalQuestion)
+    }
+
+    @MainActor
+    @Test func tutorialParserExtractsStepPointWaitAndDirective() async throws {
+        let responseText = "[TUTORIAL_STEP:1/3:first, open the add menu.] [POINT:82,24:add menu:screen1] [WAIT:5000] [CONTINUE]"
+        let result = CompanionManager.parseTutorialStep(from: responseText)
+
+        #expect(result.spokenText == "first, open the add menu.")
+        #expect(result.currentStep == 1)
+        #expect(result.totalSteps == 3)
+        #expect(result.coordinate?.x == 82)
+        #expect(result.coordinate?.y == 24)
+        #expect(result.elementLabel == "add menu")
+        #expect(result.screenNumber == 1)
+        #expect(result.waitMillis == 5000)
+        #expect(result.shouldContinue)
+        #expect(!result.isDone)
+    }
+
+    @MainActor
+    @Test func tutorialParserHandlesDoneWithoutPoint() async throws {
+        let result = CompanionManager.parseTutorialStep(
+            from: "[TUTORIAL_STEP:3/3:that's it, the cube is in the scene.] [POINT:none] [WAIT:3000] [TUTORIAL_DONE]"
+        )
+
+        #expect(result.spokenText == "that's it, the cube is in the scene.")
+        #expect(result.coordinate == nil)
+        #expect(result.elementLabel == "none")
+        #expect(result.waitMillis == 3000)
+        #expect(!result.shouldContinue)
+        #expect(result.isDone)
+    }
+
+    @MainActor
+    @Test func textFunctionCallMarkupParsesIntoToolCallAndStripsFromSpeech() async throws {
+        let responseText = """
+        adding the cube now. <xai:function_call name="execute_blender_code">
+        <parameter name="code">bpy.ops.mesh.primitive_cube_add(size=2, location=(0,0,0))</parameter>
+        <parameter name="user_prompt">add a cube to this scene</parameter>
+        </xai:function_call>
+        """
+
+        let toolCalls = CompanionManager.extractTextFunctionCalls(from: responseText)
+        #expect(toolCalls.count == 1)
+
+        let function = toolCalls.first?["function"] as? [String: Any]
+        #expect(function?["name"] as? String == "execute_blender_code")
+
+        let argumentsString = function?["arguments"] as? String
+        let argumentsData = argumentsString?.data(using: .utf8) ?? Data()
+        let arguments = try JSONSerialization.jsonObject(with: argumentsData) as? [String: Any]
+        #expect(arguments?["code"] as? String == "bpy.ops.mesh.primitive_cube_add(size=2, location=(0,0,0))")
+        #expect(arguments?["user_prompt"] as? String == "add a cube to this scene")
+        #expect(CompanionManager.stripTextFunctionCallMarkup(from: responseText) == "adding the cube now.")
+    }
+
+    @MainActor
+    @Test func idleWanderingGateRequiresFullyIdleState() async throws {
+        #expect(CompanionManager.shouldAllowIdleWandering(
+            voiceState: .idle,
+            isPanelTextInputActive: false,
+            hasResponseTask: false,
+            hasWorkerAgentTask: false,
+            isAgentLoopRunning: false,
+            isTutorialSequenceRunning: false,
+            hasDetectedElement: false
+        ))
+
+        #expect(!CompanionManager.shouldAllowIdleWandering(
+            voiceState: .silentInput,
+            isPanelTextInputActive: false,
+            hasResponseTask: false,
+            hasWorkerAgentTask: false,
+            isAgentLoopRunning: false,
+            isTutorialSequenceRunning: false,
+            hasDetectedElement: false
+        ))
+
+        #expect(!CompanionManager.shouldAllowIdleWandering(
+            voiceState: .idle,
+            isPanelTextInputActive: true,
+            hasResponseTask: false,
+            hasWorkerAgentTask: false,
+            isAgentLoopRunning: false,
+            isTutorialSequenceRunning: false,
+            hasDetectedElement: false
+        ))
+
+        #expect(!CompanionManager.shouldAllowIdleWandering(
+            voiceState: .idle,
+            isPanelTextInputActive: false,
+            hasResponseTask: false,
+            hasWorkerAgentTask: true,
+            isAgentLoopRunning: false,
+            isTutorialSequenceRunning: false,
+            hasDetectedElement: false
+        ))
+
+        #expect(!CompanionManager.shouldAllowIdleWandering(
+            voiceState: .idle,
+            isPanelTextInputActive: false,
+            hasResponseTask: false,
+            hasWorkerAgentTask: false,
+            isAgentLoopRunning: false,
+            isTutorialSequenceRunning: true,
+            hasDetectedElement: false
+        ))
+    }
+
+    @MainActor
+    @Test func screenshotChangeDetectorRequiresAtLeastOneDisplayChange() async throws {
+        let firstDisplay = CGDirectDisplayID(1)
+        let secondDisplay = CGDirectDisplayID(2)
+        let previousSignatures: [CGDirectDisplayID: CompanionManager.ScreenshotSignature] = [
+            firstDisplay: CompanionManager.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
+            secondDisplay: CompanionManager.ScreenshotSignature(byteCount: 200, samples: [4, 5, 6])
+        ]
+
+        #expect(!CompanionManager.anyScreenshotChanged(
+            previousSignaturesByDisplayID: previousSignatures,
+            currentSignaturesByDisplayID: previousSignatures
+        ))
+
+        #expect(CompanionManager.anyScreenshotChanged(
+            previousSignaturesByDisplayID: previousSignatures,
+            currentSignaturesByDisplayID: [
+                firstDisplay: CompanionManager.ScreenshotSignature(byteCount: 100, samples: [1, 2, 3]),
+                secondDisplay: CompanionManager.ScreenshotSignature(byteCount: 201, samples: [4, 5, 6])
+            ]
+        ))
+    }
+
+    @MainActor
+    @Test func mcpRegistryRecognizesAffinityServer() async throws {
+        let affinityEntry = MCPServerEntry(
+            id: "custom-affinity-canonical",
+            displayName: "Affinity",
+            command: "node",
+            arguments: ["/Users/example/Library/Application Support/Claude/Claude Extensions/ant.dir.gh.canva.affinity/server/index.js"],
+            environmentVariables: ["SSE_URL": "http://localhost:6767/sse"],
+            source: .custom,
+            transport: .stdio,
+            url: nil
+        )
+
+        #expect(MCPRegistry.isAffinityServer(affinityEntry))
+    }
+
+    @MainActor
+    @Test func computerUseClassifierBlocksDangerousCommands() async throws {
+        let executor = ComputerUseExecutor()
+
+        switch executor.classify("sudo rm -rf /") {
+        case .blocked(let reason):
+            #expect(reason.contains("sudo"))
+        default:
+            Issue.record("Expected sudo command to be blocked")
+        }
+
+        switch executor.classify("git status") {
+        case .readOnly:
+            break
+        default:
+            Issue.record("Expected git status to be read-only")
+        }
+
+        switch executor.classify("git push") {
+        case .requiresCountdown:
+            break
+        default:
+            Issue.record("Expected git push to require a countdown")
+        }
+    }
+
+}

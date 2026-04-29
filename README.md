@@ -1,162 +1,97 @@
-Update: April 27, 2026.
+# Gerer Buddy
 
-Hi there! I'm Farza, the guy that made Clicky.
+Gerer Buddy is a macOS menu bar companion app. It listens with push-to-talk, captures the current screen context, sends the transcript and screenshots through an authenticated Cloudflare Worker to Grok, and speaks the response with ElevenLabs TTS. Grok can include `[POINT:x,y:label:screenN]` tags so the purple buddy cursor can fly to and point at visible UI elements across connected displays.
 
-The existing codebase remains open source. Tinker with it, make it yours, start a company out of it, do whatever you want I don't mind. But, for all the new stuff I'm hacking on, gonna keep it private. To get the latest Clicky, you can go [here](https://www.heyclicky.com/).
+The app is menu bar-only: no Dock icon and no main app window.
 
-I also tweeted about this [here](https://x.com/FarzaTV/status/2043402737828962489).
+## Prerequisites
 
-Go crazy with this repo!! It's an MIT license.
-
-# Hi, this is Clicky.
-It's an AI teacher that lives as a buddy next to your cursor. It can see your screen, talk to you, and even point at stuff. Kinda like having a real teacher next to you.
-
-Download it [here](https://www.clicky.so/) for free.
-
-Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) that kinda blew up for a demo for more context.
-
-![Clicky — an ai buddy that lives on your mac](clicky-demo.gif)
-
-This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
-
-## Get started with Claude Code
-
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
-
-Once you get Claude running, paste this:
-
-```
-Hi Claude.
-
-Clone https://github.com/farzaa/clicky.git into my current directory.
-
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
-
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
-
-### Prerequisites
-
-- macOS 14.2+ (for ScreenCaptureKit)
+- macOS 14.2+ for ScreenCaptureKit
 - Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
+- Node.js 18+ for the Cloudflare Worker
+- A Cloudflare account
+- API keys for xAI, AssemblyAI, and ElevenLabs
 
-### 1. Set up the Cloudflare Worker
+## Worker Setup
 
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
+All production AI API access goes through the Worker. Do not put production provider API keys in the app bundle.
 
 ```bash
 cd worker
 npm install
-```
 
-Now add your secrets. Wrangler will prompt you to paste each one:
-
-```bash
-npx wrangler secret put ANTHROPIC_API_KEY
+npx wrangler secret put XAI_API_KEY
 npx wrangler secret put ASSEMBLYAI_API_KEY
 npx wrangler secret put ELEVENLABS_API_KEY
+npx wrangler secret put GERER_BUDDY_PROXY_TOKEN
+
+npx wrangler deploy
 ```
 
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
+Set the non-secret ElevenLabs voice ID in `worker/wrangler.toml`:
 
 ```toml
 [vars]
 ELEVENLABS_VOICE_ID = "your-voice-id-here"
 ```
 
-Deploy it:
+For local Worker development, create `worker/.dev.vars` with matching values:
 
-```bash
-npx wrangler deploy
+```dotenv
+XAI_API_KEY=xai-...
+ASSEMBLYAI_API_KEY=...
+ELEVENLABS_API_KEY=...
+ELEVENLABS_VOICE_ID=...
+GERER_BUDDY_PROXY_TOKEN=local-dev-token-change-me
 ```
 
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
-
-### 2. Run the Worker locally (for development)
-
-If you want to test changes to the Worker without deploying:
+Then run:
 
 ```bash
 cd worker
 npx wrangler dev
 ```
 
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
+## App Configuration
 
-```
-ANTHROPIC_API_KEY=sk-ant-...
-ASSEMBLYAI_API_KEY=...
-ELEVENLABS_API_KEY=...
-ELEVENLABS_VOICE_ID=...
-```
+The app reads the Worker URL and bearer token from `gerer-buddy/Info.plist`:
 
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
+- `GererBuddyWorkerBaseURL`
+- `GererBuddyWorkerProxyToken`
 
-### 3. Update the proxy URLs in the app
+For local development, the defaults point to `http://127.0.0.1:8787` and `local-dev-token-change-me`. For deployed builds, replace both with the deployed Worker URL and a real proxy token that matches the `GERER_BUDDY_PROXY_TOKEN` Worker secret.
 
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
+## Build And Run
+
+Open the project in Xcode:
 
 ```bash
-grep -r "clicky-proxy" leanring-buddy/
-```
-
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
-
-### 4. Open in Xcode and run
-
-```bash
-open leanring-buddy.xcodeproj
+open gerer-buddy.xcodeproj
 ```
 
 In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
-2. Set your signing team under Signing & Capabilities
-3. Hit **Cmd + R** to build and run
 
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
+1. Select the `gerer-buddy` scheme.
+2. Set your signing team under Signing & Capabilities.
+3. Build and run with Cmd+R.
 
-### Permissions the app needs
+Do not use terminal `xcodebuild` for routine local runs. The app needs macOS privacy permissions, and rebuilding/running it from the terminal can invalidate TCC permission state.
 
-- **Microphone** — for push-to-talk voice capture
-- **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
+## Permissions
+
+Gerer Buddy asks for:
+
+- Microphone access for push-to-talk voice capture.
+- Accessibility access for the global Control+Option shortcut and optional system actions.
+- Screen Recording access for screenshots.
+- ScreenCaptureKit screen-content access for display capture.
 
 ## Architecture
 
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
+- SwiftUI app with AppKit bridging for `NSStatusItem`, custom `NSPanel` windows, and cursor overlay behavior.
+- `CompanionManager.swift` owns the main push-to-talk, screenshot, Grok, TTS, tutorial, Agent Mode, and overlay state machine.
+- `CompanionScreenCaptureUtility.swift` captures and labels all connected displays.
+- `GrokAPI.swift`, `ElevenLabsTTSClient.swift`, and `AssemblyAIStreamingTranscriptionProvider.swift` call the Worker proxy.
+- `worker/src/index.ts` exposes `POST /chat`, `POST /tts`, and `POST /transcribe-token`.
 
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
-
-## Project structure
-
-```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
-```
-
-## Contributing
-
-PRs welcome. If you're using Claude Code, it already knows the codebase — just tell it what you want to build and point it at `CLAUDE.md`.
-
-Got feedback? DM me on X [@farzatv](https://x.com/farzatv).
+For the full architecture and coding-agent instructions, read `AGENTS.md`.
